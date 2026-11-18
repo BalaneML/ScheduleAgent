@@ -11,6 +11,8 @@ LLM に日本の 1 日の活動スケジュールを 1 人ずつ書かせ、社�
 | `memory_day` | 日次行動者率の差と、差が大きい時間帯の「多すぎる活動・足りない活動」の組。集団の数字だけ |
 | `memory_person` | `memory_day` に「この人の条件」（今日しない・する活動、ある時間帯にしている活動）を足す |
 
+`--show-profile` を付けると、どの条件でも 1 人目から毎回、その群の時刻別行動者率の要点（1 時間ごとに 5% 以上の活動と割合）をプロンプトに載せます。LLM に見せた文は出力フォルダの `group{d:02d}_profile.txt` に残ります。
+
 ```mermaid
 flowchart LR
     T["tg.load_rates20()[d]<br/>target (20, 96)"] --> MD["memory_day_text(X_done, target, part, top_k, min_gap)"]
@@ -65,6 +67,10 @@ uv sync    # pyproject.toml・uv.lock から .venv を作る（Python 3.14）
 # llama-server を立ててから本番
 .venv/bin/python src/llm_memory_trial.py --model-tag gemma4-12b --groups 5 0 --N 100 \
     --conditions memory_day memory_person --tag v2 --extra-json '{"top_k": 64}'
+
+# 群の時刻別行動者率を 1 人目から見せる
+.venv/bin/python src/llm_memory_trial.py --model-tag gemma4-12b --groups 5 0 --N 100 \
+    --conditions none memory_person --show-profile --tag profile --extra-json '{"top_k": 64}'
 
 # 書き直し（作業 D）。出発点は v2 の memory_person
 .venv/bin/python src/rewrite_trial.py --start outputs/llm_memory_trial/llm_gemma4-12b_N100_seed42_v2 \
