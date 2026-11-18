@@ -13,6 +13,7 @@ llm_memory_trial.py・schedule_metrics.py・score_pools.py と写し 3 つの単
     j. 写し元と一致: 起床・就寝の規則、平均時刻の読み込み、R1〜R4 の数え方が写し元と同じ値を返す
     k. 採点: score_pools の 20 分類の行が evaluate と同じ値になり、条件に従った割合を正しく数える
     l. 書き直し: 選ぶ人が総当たりと一致し、選ぶ範囲が広く → 狭く変わり、採った後の誤差が増えず、記録と推移の行数が合う
+    m. プロフィール: 群の時刻別行動者率の要点が 24 時間ぶん並び、warmup の間も含めて 1 人目から毎回プロンプトに載る
 
 g と j は DomainTransfer_trial が無い端末では飛ばす。場所は環境変数 DOMAIN_TRANSFER_ROOT で指定できる。
 
@@ -382,6 +383,47 @@ def test_rewrite() -> None:
     print(f"l. 書き直し: OK（{len(records)} 回試し、{int(curve[-1]['accepted'])} 回採った、和 {total[0]:.2f} → {total[-1]:.2f}）")
 
 
+class RecordingChat:
+    """テスト用。受け取ったメッセージを記録し、偽の応答（FakeChat）を返す"""
+
+    def __init__(self, target: np.ndarray) -> None:
+        self.fake = trial.FakeChat(target)
+        self.messages: list[list[dict[str, str]]] = []
+
+    def chat(self, messages: list[dict[str, str]], seed: int) -> tuple[str, dict[str, Any]]:
+        """メッセージを記録してから、偽の応答を返す"""
+        self.messages.append(messages)
+        return self.fake.chat(messages, seed)
+
+
+def test_profile() -> None:
+    """m. プロフィールが 24 時間ぶん並び、1 人目から毎回プロンプトに載る"""
+    d = 5
+    rates, part = tg.load_rates20()[d], tg.load_participation20()[d]
+    profile = trial.profile_text(rates, 0.05)
+    hour_lines = [ln for ln in profile.splitlines() if ln.startswith("- ")]
+    assert len(hour_lines) == 24 and hour_lines[0].startswith("- 04:00-05:00: Sleep")
+    hourly = trial.hourly_mean(rates)
+    for h, line in enumerate(hour_lines):
+        listed = [k for k in range(tg.NUM_ACT20) if f"{trial.ACTIVITY_NAMES[k]} {hourly[k, h]:.0%}" in line]
+        assert set(listed) == {k for k in range(tg.NUM_ACT20) if hourly[k, h] >= 0.05}, f"{h} 番目の時間"
+    assert "- 12:00-13:00: Work 45%, Meals 32%" in profile, "割合の大きい順に並ぶ"
+    msgs = trial.build_messages(d, "MEMORY. x", profile)[1]["content"]
+    assert msgs.index("SURVEY.") < msgs.index("MEMORY."), "プロフィールはメモリより前"
+    assert "SURVEY." not in trial.build_messages(d, "", "")[1]["content"]
+    with tempfile.TemporaryDirectory() as tmp:
+        for condition in ("none", "memory_person"):
+            client = RecordingChat(rates)
+            log_path = Path(tmp) / f"{condition}.jsonl"
+            trial.generate_group(d, condition, 8, rates, part, client, seed=1, top_k=4, min_gap=0.03, warmup=3,
+                                 max_tries=3, log_path=log_path, profile=profile)
+            assert len(client.messages) == 8
+            assert all(profile in m[1]["content"] for m in client.messages), "warmup の間も含めて毎回載る"
+            records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            assert all(r["profile_shown"] for r in records) and records[0]["memory"] == ""
+    print(f"m. プロフィール: OK（{len(profile)} 字）")
+
+
 def main() -> None:
     """全テストを順に実行する"""
     test_segments_to_slots()
@@ -396,6 +438,7 @@ def main() -> None:
     test_sources_derived_and_rules()
     test_scoring()
     test_rewrite()
+    test_profile()
     print("すべて OK")
 
 

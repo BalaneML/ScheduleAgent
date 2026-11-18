@@ -12,6 +12,9 @@ LLM には OpenAI 互換の API（llama.cpp の llama-server など）でつな�
                         「多すぎる活動・足りない活動」の組（上位 top_k 時間）を渡す。集団の数字だけ
     条件 memory_person  memory_day に「この人の条件」を足す。日次の条件は最大 person_lines 行、時刻の組は 1 行
 
+--show-profile を付けると、どの条件でも 1 人目から毎回、その群の時刻別行動者率の要点（profile_text：1 時間ごとに
+profile_min_share 以上の活動と割合）をプロンプトに載せる。メモリ（生成済みとの差）と違い、表の値そのものを最初から見せる。
+
 「この人の条件」の引き方（person_conditions）: 活動 k ごとに、残りの人数で調査の値に届くのに要る実施率
 q_k = (t_k·N − H_k)/(N − n) を出し、条件を付けなかった人での実施率 b_k と比べる。q_k < b_k なら確率
 1 − q_k/b_k で「k をしない」、q_k > b_k なら確率 (q_k − b_k)/(1 − b_k) で「k をする」と書く。
@@ -25,7 +28,8 @@ q_k = (t_k·N − H_k)/(N − n) を出し、条件を付けなかった人で�
 出力（outputs/llm_memory_trial/{stem}/）
 
     group{d:02d}_{condition}.npz     X (N, 96) int8。20 分類・04:00 起点（DomainTransfer_trial の SA の best_X と同じ並び）
-    group{d:02d}_{condition}.jsonl   1 人 1 行。プロンプト・応答・所要時間・この人の条件（conditions）
+    group{d:02d}_{condition}.jsonl   1 人 1 行。メモリ・応答・所要時間・この人の条件（conditions）・プロフィールを見せたか
+    group{d:02d}_profile.txt         --show-profile のとき、LLM に見せたプロフィールの文そのもの
     summary.csv                      群 × 条件ごとの指標（較正に使う 2 表、系列、条件に従った割合）
     curve.csv                        n 人目までの時刻別行動者率の誤差
     participation.csv                日次行動者率（公表値と生成物）
@@ -39,9 +43,11 @@ flowchart LR
     T --> MD
     PART --> PC["person_conditions(X_done, target, part, n_people, told, u, person_lines, min_gap)<br/>conds"]
     PC --> PT["person_text(conds)<br/>条件 memory_person"]
-    M1 --> P["build_messages(d, memory)"]
+    M1 --> P["build_messages(d, memory, profile)"]
     MD --> P
     PT --> P
+    PR["profile_text(target, profile_min_share)<br/>profile（--show-profile、1 人目から毎回）"] --> P
+    T --> PR
     P --> L["client.chat(messages, seed)<br/>content"]
     L --> S["segments_to_slots(segments)<br/>row (96,)"]
     S --> X["X_done に row を足す（確定）"]
@@ -326,6 +332,30 @@ def clock_hour(hour: int) -> int:
     return (ORIGIN_MIN // 60 + hour) % 24
 
 
+def profile_text(target: npt.NDArray[np.float64], min_share: float) -> str:
+    """群の時刻別行動者率の要点を英語の文にする（--show-profile）。1 人目から毎回、同じ文を見せる
+
+    1 時間ごとの平均（hourly_mean）で、min_share 以上の活動を割合の大きい順に並べる。生成済みとの差ではなく、
+    集計表の値そのものを見せる点がメモリと違う。
+
+    Args:
+        target: (20, 96) 集計表の時刻別行動者率
+        min_share: これより小さい割合の活動は挙げない（割合。0.05 は 5%）
+
+    Returns:
+        英語の文章（24 時間ぶん 24 行と、前後の説明）
+    """
+    hourly = hourly_mean(target)
+    text = ["SURVEY. Official statistics for this group (weekdays): the share of people doing each activity",
+            f"in each hour. Activities below {min_share:.0%} are not listed."]
+    for h in range(24):
+        order = [int(k) for k in np.argsort(-hourly[:, h], kind="stable") if hourly[k, h] >= min_share]
+        text.append(f"- {hour_label(h)}: " + ", ".join(f"{ACTIVITY_NAMES[k]} {hourly[k, h]:.0%}" for k in order))
+    text += ["Write a day that is realistic for this person. Across all diaries of this group,",
+             "these shares should be reproduced."]
+    return "\n".join(text)
+
+
 def memory_text(X_done: npt.NDArray[np.int8], target: npt.NDArray[np.float64], top_k: int, min_gap: float) -> str:
     """条件 memory のメモリ（11/17 の版）。時刻別行動者率の差が大きい箇所を、不足・超過それぞれ上位 top_k 個
 
@@ -522,12 +552,13 @@ def group_text(d: int) -> str:
     return f"a {SEX_TEXT[g]} {AGE_TEXT[a]} living in Japan {EMPLOY_TEXT[e]}"
 
 
-def build_messages(d: int, memory: str) -> list[dict[str, str]]:
-    """1 人ぶんのプロンプトを作る
+def build_messages(d: int, memory: str, profile: str = "") -> list[dict[str, str]]:
+    """1 人ぶんのプロンプトを作る。並びは 依頼 → 人物 → プロフィール → メモリ
 
     Args:
         d: 群の番号
         memory: メモリの文章。メモリなしのときは空文字
+        profile: profile_text の文章。見せないときは空文字
 
     Returns:
         system と user のメッセージ
@@ -535,6 +566,8 @@ def build_messages(d: int, memory: str) -> list[dict[str, str]]:
     user = ["Write the diary of one person for a weekday (Monday to Friday) in October 2021.",
             f"Person: {group_text(d)}.",
             "Write one individual from this group."]
+    if profile:
+        user += ["", profile]
     if memory:
         user += ["", memory]
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "\n".join(user)}]
@@ -543,7 +576,7 @@ def build_messages(d: int, memory: str) -> list[dict[str, str]]:
 def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np.float64],
                    part: npt.NDArray[np.float64], client: Chat, seed: int, top_k: int, min_gap: float, warmup: int,
                    max_tries: int, log_path: Path,
-                   person_lines: int = 5) -> tuple[npt.NDArray[np.int8], list[list[dict[str, Any]]]]:
+                   person_lines: int = 5, profile: str = "") -> tuple[npt.NDArray[np.int8], list[list[dict[str, Any]]]]:
     """1 群ぶんを 1 人ずつ生成する。書いた活動スケジュールは確定で、後から直さない
 
     Args:
@@ -560,6 +593,7 @@ def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np
         max_tries: 形式が正しくないときにやり直す回数の上限。超えたら直して採用する
         log_path: 1 人 1 行の記録の書き出し先（jsonl）
         person_lines: memory_person の日次の条件の数の上限
+        profile: profile_text の文章。空でなければ、warmup の間も含めて 1 人目から毎回見せる
 
     Returns:
         X (N, 96) int8 と、人ごとに付けた条件の並び（memory_person 以外は空の並び）
@@ -585,7 +619,7 @@ def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np
                 if c["kind"] in ("not", "do"):
                     told[i, c["activity"]] = 1 if c["kind"] == "do" else -1
             conditions.append(conds)
-            messages = build_messages(d, memory)
+            messages = build_messages(d, memory, profile)
             row, problem, content, meta, tries = None, "", "", {}, 0
             t0 = time.time()
             while row is None:
@@ -601,7 +635,7 @@ def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np
             X[i] = row
             sec = time.time() - t0
             log.write(json.dumps({"group": d, "condition": condition, "i": i, "tries": tries, "repaired": bool(problem),
-                                  "problem": problem, "seconds": round(sec, 2), "memory": memory,
+                                  "problem": problem, "seconds": round(sec, 2), "profile_shown": bool(profile), "memory": memory,
                                   "conditions": conds, "content": content, **meta}, ensure_ascii=False) + "\n")
             log.flush()
             print(f"[llm] 群 {d:02d} {condition:<13} {i + 1:>4}/{n_people}  {sec:6.1f} 秒  try {tries}"
@@ -621,6 +655,10 @@ def main() -> None:
     ap.add_argument("--warmup", type=int, default=5, help="この人数まではメモリを渡さない")
     ap.add_argument("--person-lines", type=int, default=5, help="memory_person の日次の条件の数の上限")
     ap.add_argument("--max-tries", type=int, default=3, help="形式が正しくないときにやり直す回数の上限")
+    ap.add_argument("--show-profile", action="store_true",
+                    help="群の時刻別行動者率の要点を 1 人目から毎回プロンプトに載せる")
+    ap.add_argument("--profile-min-share", type=float, default=0.05,
+                    help="プロフィールに挙げる活動の割合の下限（1 時間平均）")
     ap.add_argument("--base-url", default="http://127.0.0.1:8080", help="OpenAI 互換のサーバーの URL")
     ap.add_argument("--model-tag", default="dry", help="保存名に入れるモデルの呼び名（例 gemma4-12b）")
     ap.add_argument("--temperature", type=float, default=1.0)
@@ -645,6 +683,9 @@ def main() -> None:
     parts: list[dict[str, Any]] = []
     for d in args.groups:
         target = rates20[d]
+        profile = profile_text(target, args.profile_min_share) if args.show_profile else ""
+        if profile:
+            (out_dir / f"group{d:02d}_profile.txt").write_text(profile + "\n", encoding="utf-8")
         for condition in args.conditions:
             client: Chat = FakeChat(target) if args.dry_run else ServerChat(
                 args.base_url, args.model_tag, args.temperature, args.top_p, args.max_tokens,
@@ -652,9 +693,9 @@ def main() -> None:
             t0 = time.time()
             X, conditions = generate_group(d, condition, args.N, target, part20[d], client, args.seed, args.top_k,
                                            args.min_gap, args.warmup, args.max_tries,
-                                           out_dir / f"group{d:02d}_{condition}.jsonl", args.person_lines)
+                                           out_dir / f"group{d:02d}_{condition}.jsonl", args.person_lines, profile)
             np.savez_compressed(out_dir / f"group{d:02d}_{condition}.npz", X=X)
-            key = {"stem": stem, "group": d, "condition": condition}
+            key = {"stem": stem, "group": d, "condition": condition, "show_profile": bool(profile)}
             follow = follow_rates(X, conditions) if condition == "memory_person" else {}
             summary.append({**key, "n_people": args.N, **evaluate(X, target, part20[d]), **follow,
                             "minutes": (time.time() - t0) / 60})
