@@ -21,6 +21,8 @@ llm_memory_trial.py・schedule_metrics.py・score_pools.py と写し 3 つの単
        半分ずつの候補は条件ごと・モデルごとに同じ本数を重複なしで抜き、所要時間とやり直しの回数を jsonl から数える
     p. 人物像（--personas）: 一覧を指定の人数ぶん読み、どの人物像もほぼ同じ回数だけ、条件によらず同じ順で 1 人に 1 つ
        添え、プロンプトと jsonl に載る。人物像を添えないときのプロンプトは変わらない
+    q. 選び直しの絞り込みと出どころの数の曲線（pool_coverage）: --llm-conditions で指定の条件だけを読み、k 個の出どころの
+       組は重複せず、組が少なければすべて測る。出どころ 1 個（100 本から 100 人）なら、その出どころの誤差そのものになる
 
 g と j は DomainTransfer_trial が無い端末では飛ばす。場所は環境変数 DOMAIN_TRANSFER_ROOT で指定できる。
 
@@ -587,6 +589,43 @@ def test_personas() -> None:
     print(f"p. 人物像: OK（4 人を 10 人に {counts.tolist()} 回ずつ）")
 
 
+def test_source_curve() -> None:
+    """q. --llm-conditions の絞り込みと、出どころを丸ごと k 個使う曲線"""
+    rates20, part20 = tg.load_rates20(), tg.load_participation20()
+    target, part = rates20[5], part20[5]
+    runs = {f"run_{s}": _fake_rows(rates20[5], 100, seed=s) for s in (11, 12, 13)}
+    extra_none = _fake_rows(rates20[0], 100, seed=14)
+    with tempfile.TemporaryDirectory() as tmp:
+        dirs = []
+        for name, X in runs.items():
+            dirs.append(Path(tmp) / name)
+            dirs[-1].mkdir()
+            np.savez_compressed(dirs[-1] / "group05_memory_person.npz", X=X)
+        np.savez_compressed(dirs[0] / "group05_none.npz", X=extra_none)     # 1 つ目の回だけ none もある
+        cand_all = pc.collect_candidates(dirs, [], 5)
+        cand = pc.collect_candidates(dirs, [], 5, conditions=["memory_person"])
+    assert len(cand_all.X) == 400 and "run_11:none" in cand_all.source, "絞らなければすべての条件を読む"
+    assert len(cand.X) == 300 and list(dict.fromkeys(cand.source)) == [f"{n}:memory_person" for n in runs]
+    assert np.array_equal(cand.X[100:200], runs["run_12"])
+    # 組の選び方：少なければすべて、多ければ重複なしで repeats 通り
+    rng = np.random.default_rng(0)
+    assert pc.source_combos(3, 2, 5, rng) == [(0, 1), (0, 2), (1, 2)]
+    many = pc.source_combos(8, 3, 6, rng)
+    assert len(many) == len(set(many)) == 6 and all(c == tuple(sorted(c)) and len(set(c)) == 3 for c in many)
+    R, present = pc.person_rates(cand.X)
+    goal = pc.make_goal(target, part, "floor", 1.0, 100)
+    rows = pc.source_curve(cand.source, R, present, goal, 100, [1, 2, 3], 5, swap_passes=2, eg_iters=50, rng=rng)
+    selected = [r for r in rows if r["method"] == "selected"]
+    assert [r["n_sources"] for r in selected] == [1, 1, 1, 2, 2, 2], "全部の出どころ（k = 3）は測らない"
+    assert [r["n_candidates"] for r in selected] == [100, 100, 100, 200, 200, 200]
+    for r in selected[:3]:
+        X_run = runs[r["sources"].split(":")[0]]
+        assert np.isclose(r["rate_mae_pt"], rw.fit_error(X_run, target, part)[0], atol=1e-4), \
+            "100 本から 100 人なら、その回の誤差そのもの"
+    print(f"q. 出どころの数の曲線: OK（1 回 {np.mean([r['rate_mae_pt'] for r in selected[:3]]):.3f} pt → "
+          f"2 回 {np.mean([r['rate_mae_pt'] for r in selected[3:]]):.3f} pt）")
+
+
 def main() -> None:
     """全テストを順に実行する"""
     test_segments_to_slots()
@@ -605,6 +644,7 @@ def main() -> None:
     test_pool_coverage()
     test_compare_models()
     test_personas()
+    test_source_curve()
     print("すべて OK")
 
 

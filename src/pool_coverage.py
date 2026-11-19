@@ -22,6 +22,11 @@ npz に書き出す。
     最適な重み   候補に重み w（w ≥ 0、和 1）を付けた集計で目的を最小にする w を、指数勾配法で探す。
                  sum では選び直しで届く下限の目安になる。floor では床に届くかの確認にとどまる
     本数の曲線   候補から無作為に sizes 本を抜き、同じ選び方を repeats 回ずつ測る
+    出どころの数の曲線（--source-counts）
+                 出どころ（「フォルダ名:条件」）を丸ごと k 個選んで候補にし、同じ選び方を測る。種を変えて回した
+                 出力を --llm に並べ、--llm-conditions で条件を 1 つに絞れば、「k 回回して選び直すと、どこまで合うか」
+                 になる。無作為に 1 本ずつ抜く本数の曲線と違い、1 回ぶんの候補（同じ人物像の一覧から書いた日）を
+                 まとめて足すので、実際の手順と同じ単位で測れる
 
 時刻別だけで選ぶ集団（selected_rate_only）は、--objective によらず sum・day_weight = 0 で選ぶ。候補の型で時刻別が
 どこまで下がるかを見る診断用である。
@@ -31,11 +36,17 @@ npz に書き出す。
         --rewrite outputs/rewrite_trial/rewrite_gemma4-12b_from_llm_gemma4-12b_N100_seed42_v2_memory_person_shrink200 \\
         --tag gemma_floor
 
+    # 種を変えて回した人物像つきの memory_person だけを候補にし、回の数ごとの曲線も出す
+    .venv/bin/python src/pool_coverage.py --groups 5 0 \\
+        --llm outputs/llm_memory_trial/llm_gemma4-12b_N100_seed4{2,3,4,5,6,7}_persona \\
+        --llm-conditions memory_person --sizes --source-counts 1 2 3 4 5 --tag persona_mp_floor
+
 入力
 
-    --llm DIR       llm_memory_trial の出力フォルダ。group{d:02d}_{condition}.npz（X (N, 96)）をすべて候補にする
-    --rewrite DIR   rewrite_trial の出力フォルダ。group{d:02d}_rewrite.jsonl の提案を、採ったかどうかを問わず候補にする。
-                    最後の集団（group{d:02d}_rewrite.npz）は候補に足さず、比べる相手として同じ表に載せる
+    --llm DIR            llm_memory_trial の出力フォルダ。group{d:02d}_{condition}.npz（X (N, 96)）を候補にする
+    --llm-conditions C   --llm から読む条件（例 memory_person）。省くとすべての条件を読む
+    --rewrite DIR        rewrite_trial の出力フォルダ。group{d:02d}_rewrite.jsonl の提案を、採ったかどうかを問わず
+                         候補にする。最後の集団（group{d:02d}_rewrite.npz）は候補に足さず、比べる相手として同じ表に載せる
 
 出力（outputs/pool_coverage/{tag}/）
 
@@ -43,6 +54,7 @@ npz に書き出す。
     group{d:02d}_selected_rate_only.npz  時刻別 MAE だけで選んだ集団（sum・day_weight = 0）
     summary.csv                          群 × 選び方ごとの時刻別・日次 MAE と床。rewrite の最後の集団も載せる
     curve.csv                            本数の曲線（本数 × 繰り返し × 選び方）
+    source_curve.csv                     出どころの数の曲線（k × 組 × 選び方）。--source-counts を付けたときだけ
     residual.csv                         選んだ集団に残った差の上位（活動 × 1 時間）
     sources.csv                          候補の出どころごとの本数・選ばれた人数・最適な重みの合計
     args.json                            実行の設定（--objective が無い出力は、この引数を足す前の sum で選んだもの）
@@ -51,7 +63,7 @@ npz は score_pools.py の --llm にフォルダを渡せばそのまま読め�
 
 ```mermaid
 flowchart LR
-    D["--llm の npz<br/>--rewrite の jsonl"] --> C["collect_candidates(llm_dirs, rewrite_dirs, d)<br/>cand.X (M, 96)・cand.source (M,)"]
+    D["--llm の npz（--llm-conditions で絞る）<br/>--rewrite の jsonl"] --> C["collect_candidates(llm_dirs, rewrite_dirs, d, conditions)<br/>cand.X (M, 96)・cand.source (M,)"]
     C --> R["person_rates(cand.X)<br/>R (M, 1920)・present (M, 20)"]
     T["tg.load_rates20()[d]・tg.load_participation20()[d]<br/>target (20, 96)・part (20,)"] --> GO["make_goal(target, part, objective, day_weight, n_pick)<br/>goal"]
     GO --> G
@@ -62,10 +74,14 @@ flowchart LR
     SW --> O["summary.csv・residual.csv・sources.csv"]
     W --> O
     R --> S["size_curve(R, present, goal, ...)<br/>curve.csv"]
+    C --> SC["source_curve(cand.source, R, present, goal, ...)<br/>source_curve.csv"]
+    R --> SC
 ```
 """
 import argparse
+import itertools
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -136,19 +152,24 @@ def make_goal(target: npt.NDArray[np.float64], part: npt.NDArray[np.float64], ob
     return Goal(target, part, objective, day_weight, sm.floor_mae_pt(target, n_pick), sm.floor_mae_pt(part, n_pick))
 
 
-def read_llm_rows(out_dir: Path, d: int) -> list[tuple[str, npt.NDArray[np.int8]]]:
-    """llm_memory_trial の出力フォルダから、群 d の npz をすべて読む
+def read_llm_rows(out_dir: Path, d: int,
+                  conditions: list[str] | None = None) -> list[tuple[str, npt.NDArray[np.int8]]]:
+    """llm_memory_trial の出力フォルダから、群 d の npz を読む
 
     Args:
         out_dir: llm_memory_trial の出力フォルダ
         d: 群の番号
+        conditions: 読む条件の名前（例 ["memory_person"]）。None ならすべての条件を読む
 
     Returns:
         [(出どころの名前「フォルダ名:条件」, X (N, 96)), ...]
     """
+    prefix = f"group{d:02d}_"
     rows: list[tuple[str, npt.NDArray[np.int8]]] = []
-    for path in sorted(out_dir.glob(f"group{d:02d}_*.npz")):
-        rows.append((f"{out_dir.name}:{path.stem[8:]}", np.asarray(np.load(path)["X"], dtype=np.int8)))
+    for path in sorted(out_dir.glob(f"{prefix}*.npz")):
+        condition = path.stem[len(prefix):]
+        if conditions is None or condition in conditions:
+            rows.append((f"{out_dir.name}:{condition}", np.asarray(np.load(path)["X"], dtype=np.int8)))
     return rows
 
 
@@ -176,13 +197,15 @@ def read_rewrite_proposals(out_dir: Path, d: int) -> npt.NDArray[np.int8]:
     return np.stack(rows) if rows else np.empty((0, tg.NUM_SLOTS), dtype=np.int8)
 
 
-def collect_candidates(llm_dirs: list[Path], rewrite_dirs: list[Path], d: int) -> Candidates:
+def collect_candidates(llm_dirs: list[Path], rewrite_dirs: list[Path], d: int,
+                       conditions: list[str] | None = None) -> Candidates:
     """群 d の候補を、llm_memory_trial の npz と書き直しの提案から集める
 
     Args:
         llm_dirs: llm_memory_trial の出力フォルダ
         rewrite_dirs: rewrite_trial の出力フォルダ
         d: 群の番号
+        conditions: llm_dirs から読む条件の名前。None ならすべての条件を読む（書き直しの提案には効かない）
 
     Returns:
         Candidates（X と出どころ）
@@ -190,7 +213,7 @@ def collect_candidates(llm_dirs: list[Path], rewrite_dirs: list[Path], d: int) -
     parts: list[npt.NDArray[np.int8]] = []
     source: list[str] = []
     for out_dir in llm_dirs:
-        for name, X in read_llm_rows(out_dir, d):
+        for name, X in read_llm_rows(out_dir, d, conditions):
             parts.append(X)
             source += [name] * len(X)
     for out_dir in rewrite_dirs:
@@ -452,6 +475,68 @@ def size_curve(R: npt.NDArray[np.float64], present: npt.NDArray[np.float64], goa
     return rows
 
 
+def source_combos(n_sources: int, k: int, repeats: int, rng: np.random.Generator) -> list[tuple[int, ...]]:
+    """n_sources 個の出どころから k 個を選ぶ組。組が repeats 通り以下ならすべて、多ければ重複なしで repeats 通り
+
+    Returns:
+        [(出どころの番号, ...), ...]。各組の番号は小さい順
+    """
+    if math.comb(n_sources, k) <= repeats:
+        return list(itertools.combinations(range(n_sources), k))
+    combos: list[tuple[int, ...]] = []
+    while len(combos) < repeats:
+        combo = tuple(sorted(int(i) for i in rng.choice(n_sources, size=k, replace=False)))
+        if combo not in combos:
+            combos.append(combo)
+    return combos
+
+
+def source_curve(source: list[str], R: npt.NDArray[np.float64], present: npt.NDArray[np.float64], goal: Goal,
+                 n_pick: int, counts: list[int], repeats: int, swap_passes: int, eg_iters: int,
+                 rng: np.random.Generator) -> list[dict[str, Any]]:
+    """出どころを丸ごと k 個だけ候補にして選び直したときの誤差を、k ごとに測る
+
+    種を変えて回した出力を 1 つずつの出どころにすれば、「k 回回して選び直すと、どこまで合うか」になる。
+    k 個の組は source_combos で決める。全部の出どころを使う k は測らない（main が全候補から選んだ値を足す）。
+    候補が n_pick 本に満たない組も測らない。
+
+    Args:
+        source: 長さ M。候補ごとの出どころの名前（Candidates.source）
+        R: (M, 1920) person_rates の R
+        present: (M, 20) person_rates の present
+        goal: 目的
+        n_pick: 選ぶ人数
+        counts: 使う出どころの数 k の並び
+        repeats: k ごとに測る組の数の上限
+        swap_passes: 入れ替えの周の上限
+        eg_iters: 指数勾配法の更新の回数
+        rng: 組を選ぶ乱数と、select_people に渡す乱数
+
+    Returns:
+        [{"n_sources", "repeat", "n_candidates", "sources", "method", "rate_mae_pt", "part_mae_pt"}, ...]。
+        sources は使った出どころの名前を「|」でつないだもの。method は selected（貪欲法＋入れ替え）と weights
+    """
+    names = list(dict.fromkeys(source))
+    source_arr = np.array(source)
+    rows: list[dict[str, Any]] = []
+    for k in counts:
+        if k < 1 or k >= len(names):
+            continue
+        for r, combo in enumerate(source_combos(len(names), k, repeats, rng)):
+            used = [names[i] for i in combo]
+            sub = np.flatnonzero(np.isin(source_arr, used))
+            if len(sub) < n_pick:
+                continue
+            _, idx, w = select_people(R[sub], present[sub], goal, n_pick, swap_passes, eg_iters, rng)
+            w_pick = np.zeros(len(sub))
+            w_pick[idx] = 1.0 / n_pick
+            for method, weights in (("selected", w_pick), ("weights", w)):
+                rate_mae, day_mae = weighted_error(weights, R[sub], present[sub], goal.target, goal.part)
+                rows.append({"n_sources": k, "repeat": r, "n_candidates": len(sub), "sources": "|".join(used),
+                             "method": method, "rate_mae_pt": round(rate_mae, 4), "part_mae_pt": round(day_mae, 4)})
+    return rows
+
+
 def residual_cells(X: npt.NDArray[np.integer], target: npt.NDArray[np.float64], top: int) -> list[dict[str, Any]]:
     """選んだ集団の時刻別行動者率に残った差を 1 時間ごとに平均し、差の大きい順に top 個並べる"""
     survey = trial.hourly_mean(target)
@@ -477,13 +562,18 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--groups", type=int, nargs="+", default=[5, 0], help="選び直す群の番号")
     ap.add_argument("--llm", type=Path, nargs="*", default=[], help="llm_memory_trial の出力フォルダ")
+    ap.add_argument("--llm-conditions", nargs="+", default=None,
+                    help="--llm から読む条件（例 memory_person）。省くとすべての条件を読む")
     ap.add_argument("--rewrite", type=Path, nargs="*", default=[], help="rewrite_trial の出力フォルダ")
     ap.add_argument("--n-pick", type=int, default=100, help="選ぶ人数")
     ap.add_argument("--objective", choices=OBJECTIVES, default="floor",
                     help="floor: 床を超えた分だけ数える（既定）。sum: 時刻別 MAE と日次 MAE の和")
     ap.add_argument("--day-weight", type=float, default=1.0, help="目的の日次の項の重み")
     ap.add_argument("--sizes", type=int, nargs="*", default=[200, 400, 600], help="本数の曲線で抜く候補の本数")
-    ap.add_argument("--repeats", type=int, default=5, help="本数ごとに無作為に抜く回数")
+    ap.add_argument("--repeats", type=int, default=5,
+                    help="本数ごとに無作為に抜く回数。出どころの数の曲線では、k ごとに測る組の数の上限")
+    ap.add_argument("--source-counts", type=int, nargs="*", default=[],
+                    help="出どころの数の曲線で使う出どころの数 k（例 1 2 3 4 5）。省くと測らない")
     ap.add_argument("--swap-passes", type=int, default=3, help="入れ替えの周の上限")
     ap.add_argument("--eg-iters", type=int, default=3000, help="指数勾配法の更新の回数")
     ap.add_argument("--residual-top", type=int, default=15, help="residual.csv に並べる差の数")
@@ -501,13 +591,14 @@ def main() -> None:
     rates20, part20 = tg.load_rates20(), tg.load_participation20()
     summary: list[dict[str, Any]] = []
     curve: list[dict[str, Any]] = []
+    by_source: list[dict[str, Any]] = []
     residual: list[dict[str, Any]] = []
     sources: list[dict[str, Any]] = []
     for d in args.groups:
         target, part = rates20[d], part20[d]
         goal = make_goal(target, part, args.objective, args.day_weight, args.n_pick)
         goal_rate_only = make_goal(target, part, "sum", 0.0, args.n_pick)
-        cand = collect_candidates(args.llm, args.rewrite, d)
+        cand = collect_candidates(args.llm, args.rewrite, d, args.llm_conditions)
         R, present = person_rates(cand.X)
         m = len(cand.X)
         floor_rate, floor_day = goal.floor_rate, goal.floor_day
@@ -569,8 +660,28 @@ def main() -> None:
                           "rate_mae_pt": round(rate_mae, 4), "part_mae_pt": round(day_mae, 4)})
         print(f"[pool] 群 {d:02d}  本数の曲線 {time.time() - t0:.0f} 秒", flush=True)
 
+        if args.source_counts:
+            t0 = time.time()
+            source_rng = np.random.default_rng([args.seed, d, 2])
+            rows_d = source_curve(cand.source, R, present, goal, args.n_pick, args.source_counts, args.repeats,
+                                  args.swap_passes, args.eg_iters, source_rng)
+            n_sources = len(dict.fromkeys(cand.source))
+            for method, w in (("selected", w_pick), ("weights", weights["selected"])):
+                rate_mae, day_mae = weighted_error(w, R, present, target, part)
+                rows_d.append({"n_sources": n_sources, "repeat": 0, "n_candidates": m, "sources": "all",
+                               "method": method, "rate_mae_pt": round(rate_mae, 4), "part_mae_pt": round(day_mae, 4)})
+            by_source += [{"group": d, **row} for row in rows_d]
+            for k in sorted({row["n_sources"] for row in rows_d}):
+                sel = [row for row in rows_d if row["n_sources"] == k and row["method"] == "selected"]
+                print(f"[pool] 群 {d:02d}  出どころ {k} 個（{len(sel)} 組の平均）  時刻別 "
+                      f"{np.mean([row['rate_mae_pt'] for row in sel]):.3f}  日次 "
+                      f"{np.mean([row['part_mae_pt'] for row in sel]):.3f}", flush=True)
+            print(f"[pool] 群 {d:02d}  出どころの数の曲線 {time.time() - t0:.0f} 秒", flush=True)
+
     pd.DataFrame(summary).to_csv(out_dir / "summary.csv", index=False)
     pd.DataFrame(curve).to_csv(out_dir / "curve.csv", index=False)
+    if by_source:
+        pd.DataFrame(by_source).to_csv(out_dir / "source_curve.csv", index=False)
     pd.DataFrame(residual).to_csv(out_dir / "residual.csv", index=False)
     pd.DataFrame(sources).to_csv(out_dir / "sources.csv", index=False)
     print(f"[pool] 書き出し: {out_dir}")
