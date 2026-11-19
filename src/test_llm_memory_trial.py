@@ -13,7 +13,12 @@ llm_memory_trial.py・schedule_metrics.py・score_pools.py と写し 3 つの単
     j. 写し元と一致: 起床・就寝の規則、平均時刻の読み込み、R1〜R4 の数え方が写し元と同じ値を返す
     k. 採点: score_pools の 20 分類の行が evaluate と同じ値になり、条件に従った割合を正しく数える
     l. 書き直し: 選ぶ人が総当たりと一致し、選ぶ範囲が広く → 狭く変わり、採った後の誤差が増えず、記録と推移の行数が合う
-    m. プロフィール: 群の時刻別行動者率の要点が 24 時間ぶん並び、warmup の間も含めて 1 人目から毎回プロンプトに載る
+    m. 時刻別行動者率初回から見せ: 群の時刻別行動者率の要点が 24 時間ぶん並び、warmup の間も含めて 1 人目から毎回プロンプトに載る
+    n. 選び直し（pool_coverage）: npz と書き直しの jsonl から候補を元の 1 日のまま集め、重みの誤差が fit_error と一致し、
+       貪欲法＋入れ替えが目標を作った 100 人を見つけ、入れ替え・最適な重みで目的が増えない。floor の目的は床を超えた分
+       だけを数え、両表とも床以下になったら入れ替えをやめ、目的が 0 の候補が複数あれば乱数で選ぶ
+    o. モデルの比較（compare_models）: 条件ごとに最初のフォルダの生成物を読み、偏りの相関は同じ生成物で 1 になり、
+       半分ずつの候補は条件ごと・モデルごとに同じ本数を重複なしで抜き、所要時間とやり直しの回数を jsonl から数える
 
 g と j は DomainTransfer_trial が無い端末では飛ばす。場所は環境変数 DOMAIN_TRANSFER_ROOT で指定できる。
 
@@ -32,7 +37,9 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import compare_models as cm  # noqa: E402
 import llm_memory_trial as trial  # noqa: E402
+import pool_coverage as pc  # noqa: E402
 import rewrite_trial as rw  # noqa: E402
 import schedule_metrics as sm  # noqa: E402
 import schedule_rules as sr  # noqa: E402
@@ -396,32 +403,148 @@ class RecordingChat:
         return self.fake.chat(messages, seed)
 
 
-def test_profile() -> None:
-    """m. プロフィールが 24 時間ぶん並び、1 人目から毎回プロンプトに載る"""
+def test_rates_first() -> None:
+    """m. 時刻別行動者率初回から見せが 24 時間ぶん並び、1 人目から毎回プロンプトに載る"""
     d = 5
     rates, part = tg.load_rates20()[d], tg.load_participation20()[d]
-    profile = trial.profile_text(rates, 0.05)
-    hour_lines = [ln for ln in profile.splitlines() if ln.startswith("- ")]
+    rates_first = trial.rates_first_text(rates, 0.05)
+    hour_lines = [ln for ln in rates_first.splitlines() if ln.startswith("- ")]
     assert len(hour_lines) == 24 and hour_lines[0].startswith("- 04:00-05:00: Sleep")
     hourly = trial.hourly_mean(rates)
     for h, line in enumerate(hour_lines):
         listed = [k for k in range(tg.NUM_ACT20) if f"{trial.ACTIVITY_NAMES[k]} {hourly[k, h]:.0%}" in line]
         assert set(listed) == {k for k in range(tg.NUM_ACT20) if hourly[k, h] >= 0.05}, f"{h} 番目の時間"
-    assert "- 12:00-13:00: Work 45%, Meals 32%" in profile, "割合の大きい順に並ぶ"
-    msgs = trial.build_messages(d, "MEMORY. x", profile)[1]["content"]
-    assert msgs.index("SURVEY.") < msgs.index("MEMORY."), "プロフィールはメモリより前"
+    assert "- 12:00-13:00: Work 45%, Meals 32%" in rates_first, "割合の大きい順に並ぶ"
+    msgs = trial.build_messages(d, "MEMORY. x", rates_first)[1]["content"]
+    assert msgs.index("SURVEY.") < msgs.index("MEMORY."), "時刻別行動者率初回から見せはメモリより前"
     assert "SURVEY." not in trial.build_messages(d, "", "")[1]["content"]
     with tempfile.TemporaryDirectory() as tmp:
         for condition in ("none", "memory_person"):
             client = RecordingChat(rates)
             log_path = Path(tmp) / f"{condition}.jsonl"
             trial.generate_group(d, condition, 8, rates, part, client, seed=1, top_k=4, min_gap=0.03, warmup=3,
-                                 max_tries=3, log_path=log_path, profile=profile)
+                                 max_tries=3, log_path=log_path, rates_first=rates_first)
             assert len(client.messages) == 8
-            assert all(profile in m[1]["content"] for m in client.messages), "warmup の間も含めて毎回載る"
+            assert all(rates_first in m[1]["content"] for m in client.messages), "warmup の間も含めて毎回載る"
             records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
-            assert all(r["profile_shown"] for r in records) and records[0]["memory"] == ""
-    print(f"m. プロフィール: OK（{len(profile)} 字）")
+            assert all(r["rates_first_shown"] for r in records) and records[0]["memory"] == ""
+    print(f"m. 時刻別行動者率初回から見せ: OK（{len(rates_first)} 字）")
+
+
+def _fake_rows(target: np.ndarray, n: int, seed: int) -> np.ndarray:
+    """テスト用。FakeChat の応答 n 人ぶんを 96 スロットにする（generate_group と違い、1 人ごとの表示を出さない）"""
+    fake = trial.FakeChat(target)
+    rows: list[np.ndarray] = []
+    for i in range(n):
+        content, _ = fake.chat([], seed * 1000 + i)
+        row, _ = trial.segments_to_slots(json.loads(content)["segments"])
+        assert row is not None
+        rows.append(row)
+    return np.stack(rows)
+
+
+def test_pool_coverage() -> None:
+    """n. 候補を元の 1 日のまま集め、重みの誤差が fit_error と一致し、選び直しが目標を作った 100 人を見つける"""
+    rates20 = tg.load_rates20()
+    planted = _fake_rows(rates20[5], 100, seed=1)         # 目標を作る 100 人
+    other = _fake_rows(rates20[0], 300, seed=2)           # 別の群の分布から引いた 300 人
+    target, part = sm.slot_rates(planted), sm.participation(planted)
+    with tempfile.TemporaryDirectory() as tmp:
+        llm_dir, rw_dir = Path(tmp) / "llm_x", Path(tmp) / "rewrite_x"
+        llm_dir.mkdir()
+        rw_dir.mkdir()
+        np.savez_compressed(llm_dir / "group05_none.npz", X=planted)
+        with open(rw_dir / "group05_rewrite.jsonl", "w", encoding="utf-8") as f:
+            for t, row in enumerate(other):
+                f.write(json.dumps({"t": t, "content": json.dumps({"segments": trial.slots_to_segments(row)})}) + "\n")
+        cand = pc.collect_candidates([llm_dir], [rw_dir], 5)
+    assert cand.X.shape == (400, tg.NUM_SLOTS) and np.array_equal(cand.X[:100], planted)
+    assert np.array_equal(cand.X[100:], other), "書き直しの jsonl の提案が元の 1 日に戻る"
+    assert cand.source[0] == "llm_x:none" and cand.source[-1] == "rewrite_x:proposal"
+    R, present = pc.person_rates(cand.X)
+    w_some = np.zeros(len(R))
+    w_some[100:200] = 1.0 / 100
+    assert np.allclose(pc.weighted_error(w_some, R, present, target, part),
+                       rw.fit_error(cand.X[100:200], target, part)), "n 人に 1/n ずつなら fit_error と同じ値"
+
+    goal_sum = pc.make_goal(target, part, "sum", 1.0, 100)
+
+    def total(w: np.ndarray, goal: pc.Goal = goal_sum) -> float:
+        """重み w の目的の値"""
+        return float(pc.objective_value(w @ R, w @ present, goal))
+
+    rng = np.random.default_rng(0)
+    idx_greedy, idx, w = pc.select_people(R, present, goal_sum, 100, swap_passes=3, eg_iters=300, rng=rng)
+    w_greedy, w_pick = np.zeros(len(R)), np.zeros(len(R))
+    w_greedy[idx_greedy] = 1.0 / 100
+    w_pick[idx] = 1.0 / 100
+    assert len(set(idx.tolist())) == 100, "重複なしで選ぶ"
+    assert total(w_pick) <= total(w_greedy) + 1e-9, "入れ替えで目的は増えない"
+    assert total(w) <= total(w_pick) + 1e-9, "最適な重みは、選んだ 100 人に等しく付けた重みより悪くならない"
+    rate_mae, _ = rw.fit_error(cand.X[idx], target, part)
+    assert rate_mae < 0.2, f"目標を作った 100 人を見つける（時刻別 {rate_mae:.3f} pt）"
+    # floor：床を超えた分だけ数える。両表とも床以下なら 0 で、入れ替えはそこで止まる（床より下へ合わせにいかない）
+    goal_floor = pc.make_goal(target, part, "floor", 1.0, 100)
+    assert np.isclose(goal_floor.floor_rate, sm.floor_mae_pt(target, 100))
+    rate_g, day_g = rw.fit_error(cand.X[idx_greedy], target, part)
+    expected = max(rate_g - goal_floor.floor_rate, 0.0) + max(day_g - goal_floor.floor_day, 0.0)
+    assert np.isclose(total(w_greedy, goal_floor), expected), "floor の値は、床を超えた分の和"
+    _, idx_f, _ = pc.select_people(R, present, goal_floor, 100, swap_passes=3, eg_iters=300, rng=rng)
+    rate_f, day_f = rw.fit_error(cand.X[idx_f], target, part)
+    assert rate_f <= goal_floor.floor_rate and day_f <= goal_floor.floor_day, "目標が候補にあれば両表とも床に届く"
+    start = np.arange(100, dtype=np.intp)                    # 目標を作った 100 人（MAE 0 なので目的も 0）
+    w_start = np.zeros(len(R))
+    w_start[start] = 1.0 / 100
+    assert total(w_start, goal_floor) == 0.0
+    assert np.array_equal(pc.swap_refine(R, present, goal_floor, start, 3), start), "目的が 0 なら入れ替えない"
+    shifted = np.concatenate([np.arange(1, 100), [100]]).astype(np.intp)       # 1 人だけ別の群の人に替えた 100 人
+    w_shift = np.zeros(len(R))
+    w_shift[shifted] = 1.0 / 100
+    refined = pc.swap_refine(R, present, goal_sum, shifted, 3)
+    w_ref = np.zeros(len(R))
+    w_ref[refined] = 1.0 / 100
+    assert total(w_ref) <= total(w_shift), "sum では床より下でも入れ替えを続け、目的は増えない"
+    # 目的が 0 の候補が複数あれば乱数で選び、並び順の先頭に偏らない
+    loss = np.array([np.inf, 0.0, 0.0, 0.0, 1.0])
+    assert {pc.pick_min(loss, rng) for _ in range(200)} == {1, 2, 3}
+    assert pc.pick_min(np.array([2.0, 1.0, 3.0]), rng) == 1, "0 が無ければ最小の番号"
+    print(f"n. 選び直し: OK（sum で時刻別 {rate_mae:.3f} pt、目標を作った 100 人から {int((idx < 100).sum())} 人を選んだ。"
+          f"floor で時刻別 {rate_f:.3f}・日次 {day_f:.3f}、床 {goal_floor.floor_rate:.3f}・{goal_floor.floor_day:.3f}）")
+
+
+def test_compare_models() -> None:
+    """o. 生成物の読み込み、偏りの相関、半分ずつの候補の作り方、所要時間の数え方"""
+    rates20 = tg.load_rates20()
+    target = rates20[5]
+    rows = {"a": _fake_rows(rates20[5], 100, seed=3), "b": _fake_rows(rates20[0], 100, seed=4)}
+    for offset, X in zip((0, 100), rows.values()):            # 先頭 2 スロットに通し番号を入れ、200 行をすべて異なる 1 日にする
+        serial = np.arange(offset, offset + len(X))
+        X[:, 0], X[:, 1] = serial // tg.NUM_ACT20, serial % tg.NUM_ACT20
+    with tempfile.TemporaryDirectory() as tmp:
+        dirs = {}
+        for name, X in rows.items():
+            dirs[name] = Path(tmp) / name
+            dirs[name].mkdir()
+            np.savez_compressed(dirs[name] / "group05_none.npz", X=X)
+            with open(dirs[name] / "group05_none.jsonl", "w", encoding="utf-8") as f:
+                for i in range(len(X)):
+                    f.write(json.dumps({"i": i, "seconds": 10.0 + i % 2, "tries": 1 + i % 4 // 3,
+                                        "repaired": i == 0}) + "\n")
+        X_first, log_first = cm.find_condition([dirs["a"], dirs["b"]], 5, "none")
+        assert np.array_equal(X_first, rows["a"]) and log_first.parent == dirs["a"], "先のフォルダを使う"
+        cost = cm.cost_row(log_first)
+    assert cost == {"n": 100.0, "seconds_mean": 10.5, "tries_mean": 1.25, "repaired_share": 0.01}
+    assert np.isclose(cm.bias_correlation(rows["a"], rows["a"], target), 1.0), "同じ生成物なら相関は 1"
+    pools_a = {"none": rows["a"], "memory_person": rows["a"][::-1].copy()}
+    pools_b = {"none": rows["b"], "memory_person": rows["b"][::-1].copy()}
+    X_mix = cm.mix_pools(pools_a, pools_b, 50, np.random.default_rng(0))
+    assert X_mix.shape == (200, tg.NUM_SLOTS)
+    for block, source in zip(range(4), (rows["a"], rows["b"], rows["a"], rows["b"])):
+        part = X_mix[block * 50:(block + 1) * 50]
+        pool = {r.tobytes() for r in source}
+        assert all(r.tobytes() in pool for r in part), "条件ごとに A・B の順で 50 本ずつ"
+        assert len({r.tobytes() for r in part}) == 50, "重複なしで抜く"
+    print(f"o. モデルの比較: OK（所要時間 {cost['seconds_mean']} 秒、やり直し {cost['tries_mean']} 回）")
 
 
 def main() -> None:
@@ -438,7 +561,9 @@ def main() -> None:
     test_sources_derived_and_rules()
     test_scoring()
     test_rewrite()
-    test_profile()
+    test_rates_first()
+    test_pool_coverage()
+    test_compare_models()
     print("すべて OK")
 
 

@@ -11,7 +11,7 @@ LLM に日本の 1 日の活動スケジュールを 1 人ずつ書かせ、社�
 | `memory_day` | 日次行動者率の差と、差が大きい時間帯の「多すぎる活動・足りない活動」の組。集団の数字だけ |
 | `memory_person` | `memory_day` に「この人の条件」（今日しない・する活動、ある時間帯にしている活動）を足す |
 
-`--show-profile` を付けると、どの条件でも 1 人目から毎回、その群の時刻別行動者率の要点（1 時間ごとに 5% 以上の活動と割合）をプロンプトに載せます。LLM に見せた文は出力フォルダの `group{d:02d}_profile.txt` に残ります。
+`--show-rates-first` を付けると、どの条件でも 1 人目から毎回、その群の時刻別行動者率の要点（1 時間ごとに 5% 以上の活動と割合）をプロンプトに載せます。LLM に見せた文は出力フォルダの `group{d:02d}_rates_first.txt` に残ります。
 
 ```mermaid
 flowchart LR
@@ -36,11 +36,13 @@ flowchart LR
 | `src/llm_memory_trial.py` | 試行の本体。LLM には OpenAI 互換の API（llama.cpp の `llama-server` など）でつなぐ |
 | `src/schedule_metrics.py` | 採点の指標。較正に使う 2 表、評価だけに残す表（起床・就寝）、系列、R1〜R4 の違反、条件に従った割合 |
 | `src/rewrite_trial.py` | 作業 D。llm_memory_trial の出力を出発点に、差に効いている人を LLM に書き直させ、較正の 2 表との差が下がれば採る。`--select shrink` で選ぶ範囲を SA のように広く → 狭くする |
+| `src/pool_coverage.py` | LLM の出力と書き直しの提案（採らなかったものも含む）をすべて候補にし、コードが候補から 100 人を選び直す。目的の既定は、各表の床を超えた分だけを数える `floor`（床より下へは合わせない）。LLM は呼ばない |
 | `src/score_pools.py` | LLM・SA・DGM（2 段階学習）の生成物を同じ指標で採点し、1 つの CSV に書く |
 | `src/stula_targets.py` | 集計表 2 つを 28 群 × 20 活動の配列で読む。DomainTransfer_trial の `sa_targets.py` からの写し |
 | `src/stula_derived_times.py` | 公表の規則で起床・就寝時刻を決め、平均時刻編の公表値を読む。DomainTransfer_trial の `src/eval` などからの写し |
 | `src/schedule_rules.py` | SA のルール R1〜R4 の違反を数える（評価だけに使う）。DomainTransfer_trial の `sa_core.py` からの写し |
-| `src/test_llm_memory_trial.py` | 単体テスト 12 項目。g と j は写し元と同じ値が返るかを確かめる |
+| `src/compare_models.py` | 2 つの LLM の生成物（none・memory_person）を比べる。none の偏りのモデル間の相関、本数と条件の内訳をそろえて混ぜた候補での選び直し、1 本あたりの所要時間とやり直しの回数 |
+| `src/test_llm_memory_trial.py` | 単体テスト 15 項目（a〜o）。g と j は写し元と同じ値が返るかを確かめる |
 
 ## 準備
 
@@ -70,11 +72,18 @@ uv sync    # pyproject.toml・uv.lock から .venv を作る（Python 3.14）
 
 # 群の時刻別行動者率を 1 人目から見せる
 .venv/bin/python src/llm_memory_trial.py --model-tag gemma4-12b --groups 5 0 --N 100 \
-    --conditions none memory_person --show-profile --tag profile --extra-json '{"top_k": 64}'
+    --conditions none memory_person --show-rates-first --tag rates_first --extra-json '{"top_k": 64}'
 
 # 書き直し（作業 D）。出発点は v2 の memory_person
 .venv/bin/python src/rewrite_trial.py --start outputs/llm_memory_trial/llm_gemma4-12b_N100_seed42_v2 \
     --model-tag gemma4-12b --groups 5 0 --select shrink --tag shrink --extra-json '{"top_k": 64}'
+
+# 候補から選び直す（LLM を呼ばない）。選んだ 100 人は outputs/pool_coverage/{tag}/group{d:02d}_selected.npz
+R=outputs/rewrite_trial/rewrite_gemma4-12b_from_llm_gemma4-12b_N100_seed42_v2_memory_person
+.venv/bin/python src/pool_coverage.py --groups 5 0 \
+    --llm outputs/llm_memory_trial/llm_gemma4-12b_N100_seed42 outputs/llm_memory_trial/llm_gemma4-12b_N100_seed42_v2 \
+          outputs/llm_memory_trial/llm_gemma4-12b_N100_seed42_rates_first \
+    --rewrite $R ${R}_shrink ${R}_shrink200 --objective floor --tag gemma_floor
 
 # 採点（LLM の出力フォルダと SA の pool を並べる）
 .venv/bin/python src/score_pools.py --llm outputs/llm_memory_trial/llm_gemma4-12b_N100_seed42 \
