@@ -13,6 +13,8 @@ LLM に日本の 1 日の活動スケジュールを 1 人ずつ書かせ、社�
 
 `--show-rates-first` を付けると、どの条件でも 1 人目から毎回、その群の時刻別行動者率の要点（1 時間ごとに 5% 以上の活動と割合）をプロンプトに載せます。LLM に見せた文は出力フォルダの `group{d:02d}_rates_first.txt` に残ります。
 
+`--personas 20` を付けると、群ごとに 1 回だけ LLM に「平日の過ごし方が互いに違う 20 人の人物像」を書かせ、1 人に 1 つずつ日記のプロンプトに添えます。どの人物像もほぼ同じ回数使います。人物像の一覧は `group{d:02d}_personas.json` に、各人に添えた人物像は jsonl の `persona` に残ります。人物像の割合は現実と合わないので、候補の型を広げる用途で使い、割合は `pool_coverage.py` の選び直しに任せます。
+
 ```mermaid
 flowchart LR
     T["tg.load_rates20()[d]<br/>target (20, 96)"] --> MD["memory_day_text(X_done, target, part, top_k, min_gap)"]
@@ -42,7 +44,7 @@ flowchart LR
 | `src/stula_derived_times.py` | 公表の規則で起床・就寝時刻を決め、平均時刻編の公表値を読む。DomainTransfer_trial の `src/eval` などからの写し |
 | `src/schedule_rules.py` | SA のルール R1〜R4 の違反を数える（評価だけに使う）。DomainTransfer_trial の `sa_core.py` からの写し |
 | `src/compare_models.py` | 2 つの LLM の生成物（none・memory_person）を比べる。none の偏りのモデル間の相関、本数と条件の内訳をそろえて混ぜた候補での選び直し、1 本あたりの所要時間とやり直しの回数 |
-| `src/test_llm_memory_trial.py` | 単体テスト 15 項目（a〜o）。g と j は写し元と同じ値が返るかを確かめる |
+| `src/test_llm_memory_trial.py` | 単体テスト 16 項目（a〜p）。g と j は写し元と同じ値が返るかを確かめる |
 
 ## 準備
 
@@ -69,6 +71,10 @@ uv sync    # pyproject.toml・uv.lock から .venv を作る（Python 3.14）
 # llama-server を立ててから本番
 .venv/bin/python src/llm_memory_trial.py --model-tag gemma4-12b --groups 5 0 --N 100 \
     --conditions memory_day memory_person --tag v2 --extra-json '{"top_k": 64}'
+
+# 人物像を群ごとに 20 人ぶん書かせ、1 人に 1 つ添える
+.venv/bin/python src/llm_memory_trial.py --model-tag gemma4-12b --groups 5 0 --N 100 \
+    --conditions none memory_person --personas 20 --tag persona --extra-json '{"top_k": 64}'
 
 # 群の時刻別行動者率を 1 人目から見せる
 .venv/bin/python src/llm_memory_trial.py --model-tag gemma4-12b --groups 5 0 --N 100 \

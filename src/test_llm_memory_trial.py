@@ -19,6 +19,8 @@ llm_memory_trial.py・schedule_metrics.py・score_pools.py と写し 3 つの単
        だけを数え、両表とも床以下になったら入れ替えをやめ、目的が 0 の候補が複数あれば乱数で選ぶ
     o. モデルの比較（compare_models）: 条件ごとに最初のフォルダの生成物を読み、偏りの相関は同じ生成物で 1 になり、
        半分ずつの候補は条件ごと・モデルごとに同じ本数を重複なしで抜き、所要時間とやり直しの回数を jsonl から数える
+    p. 人物像（--personas）: 一覧を指定の人数ぶん読み、どの人物像もほぼ同じ回数だけ、条件によらず同じ順で 1 人に 1 つ
+       添え、プロンプトと jsonl に載る。人物像を添えないときのプロンプトは変わらない
 
 g と j は DomainTransfer_trial が無い端末では飛ばす。場所は環境変数 DOMAIN_TRANSFER_ROOT で指定できる。
 
@@ -397,10 +399,11 @@ class RecordingChat:
         self.fake = trial.FakeChat(target)
         self.messages: list[list[dict[str, str]]] = []
 
-    def chat(self, messages: list[dict[str, str]], seed: int) -> tuple[str, dict[str, Any]]:
+    def chat(self, messages: list[dict[str, str]], seed: int, schema: dict[str, Any] | None = None,
+             max_tokens: int | None = None) -> tuple[str, dict[str, Any]]:
         """メッセージを記録してから、偽の応答を返す"""
         self.messages.append(messages)
-        return self.fake.chat(messages, seed)
+        return self.fake.chat(messages, seed, schema, max_tokens)
 
 
 def test_rates_first() -> None:
@@ -547,6 +550,43 @@ def test_compare_models() -> None:
     print(f"o. モデルの比較: OK（所要時間 {cost['seconds_mean']} 秒、やり直し {cost['tries_mean']} 回）")
 
 
+def test_personas() -> None:
+    """p. 人物像の一覧の読み込み、割り当ての回数と順、プロンプトと jsonl への載り方"""
+    d = 5
+    rates, part = tg.load_rates20()[d], tg.load_participation20()[d]
+    schema = trial.persona_schema(4)
+    assert schema["properties"]["personas"]["minItems"] == 4 == schema["properties"]["personas"]["maxItems"]
+    client = RecordingChat(rates)
+    personas, content = trial.persona_menu(client, d, 4, seed=1, max_tries=3)
+    assert len(personas) == 4 and json.loads(content)["personas"][0]["description"] == personas[0]
+    menu_prompt = client.messages[0][1]["content"]
+    assert menu_prompt.startswith("List 4 different kinds of people who are a man aged 35-44")
+    assert client.messages[0][0]["content"] == trial.PERSONA_SYSTEM_PROMPT
+    # 割り当て：10 人に 4 つなら、1 周（4 人）ずつ並べ替えてつなぐので、各人物像は 2〜3 回
+    order = trial.persona_order(10, 4, seed=1, d=d)
+    counts = np.bincount(order, minlength=4)
+    assert counts.min() >= 2 and counts.max() <= 3 and sorted(order[:4].tolist()) == [0, 1, 2, 3]
+    assert np.array_equal(order, trial.persona_order(10, 4, seed=1, d=d)), "同じ種なら同じ順"
+    # 添えないときのプロンプトは前と同じ（「About this individual」の行が無い）
+    plain = trial.build_messages(d, "MEMORY. x")[1]["content"]
+    assert "About this individual" not in plain
+    with tempfile.TemporaryDirectory() as tmp:
+        logs = {}
+        for condition in ("none", "memory_person"):
+            rec = RecordingChat(rates)
+            log_path = Path(tmp) / f"{condition}.jsonl"
+            trial.generate_group(d, condition, 10, rates, part, rec, seed=1, top_k=4, min_gap=0.03, warmup=3,
+                                 max_tries=3, log_path=log_path, personas=personas)
+            records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            for r, m in zip(records, rec.messages):
+                assert r["persona"] == personas[r["persona_index"]]
+                assert f"About this individual (a usual weekday for them; today may differ): {r['persona']}" \
+                    in m[1]["content"], "人物像はプロンプトに載る"
+            logs[condition] = [r["persona_index"] for r in records]
+    assert logs["none"] == logs["memory_person"] == order.tolist(), "条件によらず同じ順で添える"
+    print(f"p. 人物像: OK（4 人を 10 人に {counts.tolist()} 回ずつ）")
+
+
 def main() -> None:
     """全テストを順に実行する"""
     test_segments_to_slots()
@@ -564,6 +604,7 @@ def main() -> None:
     test_rates_first()
     test_pool_coverage()
     test_compare_models()
+    test_personas()
     print("すべて OK")
 
 

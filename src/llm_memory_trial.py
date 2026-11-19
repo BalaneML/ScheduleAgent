@@ -15,6 +15,10 @@ LLM には OpenAI 互換の API（llama.cpp の llama-server など）でつな�
 --show-rates-first を付けると、どの条件でも 1 人目から毎回、その群の時刻別行動者率の要点（rates_first_text：1 時間ごとに
 rates_first_min_share 以上の活動と割合）をプロンプトに載せる。メモリ（生成済みとの差）と違い、表の値そのものを最初から見せる。
 
+--personas N を付けると、群ごとに 1 回だけ LLM に「平日の過ごし方が互いに違う N 人の人物像」を書かせ（persona_menu）、
+1 人ずつ日記のプロンプトに 1 つ添える。割り当ては人物像を 1 周ずつ並べ替えてつなぐ（persona_order）。人物像の一覧も
+LLM が書くので、人が書いた知識は入らない。割合は後の選び直し（pool_coverage）が決めるので、人物像は候補の型を広げる役だけを持つ。
+
 「この人の条件」の引き方（person_conditions）: 活動 k ごとに、残りの人数で調査の値に届くのに要る実施率
 q_k = (t_k·N − H_k)/(N − n) を出し、条件を付けなかった人での実施率 b_k と比べる。q_k < b_k なら確率
 1 − q_k/b_k で「k をしない」、q_k > b_k なら確率 (q_k − b_k)/(1 − b_k) で「k をする」と書く。
@@ -24,12 +28,17 @@ q_k = (t_k·N − H_k)/(N − n) を出し、条件を付けなかった人で�
     # サーバーにつなぐ
     .venv/bin/python src/llm_memory_trial.py --model-tag gemma4-12b --groups 5 0 --N 100 \\
         --conditions memory_day memory_person --tag v2
+    # 人物像を群ごとに 20 人ぶん書かせ、1 人に 1 つ添える
+    .venv/bin/python src/llm_memory_trial.py --model-tag gemma4-12b --groups 5 0 --N 100 \\
+        --conditions none memory_person --personas 20 --tag persona
 
 出力（outputs/llm_memory_trial/{stem}/）
 
     group{d:02d}_{condition}.npz     X (N, 96) int8。20 分類・04:00 起点（DomainTransfer_trial の SA の best_X と同じ並び）
-    group{d:02d}_{condition}.jsonl   1 人 1 行。メモリ・応答・所要時間・この人の条件（conditions）・時刻別行動者率初回から見せをしたか
+    group{d:02d}_{condition}.jsonl   1 人 1 行。メモリ・応答・所要時間・この人の条件（conditions）・時刻別行動者率初回から見せをしたか・
+                                     添えた人物像（persona、persona_index。添えないときは空文字と −1）
     group{d:02d}_rates_first.txt     --show-rates-first のとき、LLM に見せた時刻別行動者率初回から見せの文そのもの
+    group{d:02d}_personas.json       --personas のとき、LLM が書いた人物像の一覧と、そのときの応答そのもの
     summary.csv                      群 × 条件ごとの指標（較正に使う 2 表、系列、条件に従った割合）
     curve.csv                        n 人目までの時刻別行動者率の誤差
     participation.csv                日次行動者率（公表値と生成物）
@@ -43,11 +52,13 @@ flowchart LR
     T --> MD
     PART --> PC["person_conditions(X_done, target, part, n_people, told, u, person_lines, min_gap)<br/>conds"]
     PC --> PT["person_text(conds)<br/>条件 memory_person"]
-    M1 --> P["build_messages(d, memory, rates_first)"]
+    M1 --> P["build_messages(d, memory, rates_first, persona)"]
     MD --> P
     PT --> P
     PR["rates_first_text(target, rates_first_min_share)<br/>rates_first（--show-rates-first、1 人目から毎回）"] --> P
     T --> PR
+    PM["persona_menu(client, d, n_personas, seed, max_tries)<br/>personas（--personas、群ごとに 1 回）"] --> PO["persona_order(n_people, len(personas), seed, d)<br/>i 人目の persona"]
+    PO --> P
     P --> L["client.chat(messages, seed)<br/>content"]
     L --> S["segments_to_slots(segments)<br/>row (96,)"]
     S --> X["X_done に row を足す（確定）"]
@@ -164,12 +175,42 @@ EMPLOY_TEXT = [
 CLOSING_TEXT = ["Choose this person's day so that the group as a whole moves closer to the survey statistics,",
                 "while the day stays realistic for one person."]
 
+# 人物像の一覧を書かせるとき（--personas）の system プロンプト。日記の system プロンプトとは別にする
+PERSONA_SYSTEM_PROMPT = "\n".join([
+    "You know how people living in Japan spend their weekdays.",
+    "You describe people for a time-use study (Survey on Time Use and Leisure Activities, Statistics Bureau of Japan).",
+])
+PERSONA_MAX_TOKENS = 4000      # 人物像の一覧の応答の上限（20 人で 1,000 トークン前後）
+
+
+def persona_schema(n_personas: int) -> dict[str, Any]:
+    """人物像の一覧の出力の型。ちょうど n_personas 人ぶんの説明の並び"""
+    return {
+        "type": "object",
+        "properties": {
+            "personas": {
+                "type": "array",
+                "minItems": n_personas,
+                "maxItems": n_personas,
+                "items": {
+                    "type": "object",
+                    "properties": {"description": {"type": "string"}},
+                    "required": ["description"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["personas"],
+        "additionalProperties": False,
+    }
+
 
 class Chat(Protocol):
     """LLM への問い合わせ。本物のサーバーと空回し用の偽物で同じ形にする"""
 
-    def chat(self, messages: list[dict[str, str]], seed: int) -> tuple[str, dict[str, Any]]:
-        """メッセージを送り、(応答の本文, 付随する情報) を返す"""
+    def chat(self, messages: list[dict[str, str]], seed: int, schema: dict[str, Any] | None = None,
+             max_tokens: int | None = None) -> tuple[str, dict[str, Any]]:
+        """メッセージを送り、(応答の本文, 付随する情報) を返す。schema が None なら日記の型（DIARY_SCHEMA）"""
         ...
 
 
@@ -196,21 +237,26 @@ class ServerChat:
         self.extra = extra
         self.timeout = timeout
 
-    def chat(self, messages: list[dict[str, str]], seed: int) -> tuple[str, dict[str, Any]]:
-        """1 回問い合わせる。出力は DIARY_SCHEMA の型に縛る
+    def chat(self, messages: list[dict[str, str]], seed: int, schema: dict[str, Any] | None = None,
+             max_tokens: int | None = None) -> tuple[str, dict[str, Any]]:
+        """1 回問い合わせる。出力は schema の型に縛る
 
         Args:
             messages: system と user のメッセージ
             seed: サンプリングの種
+            schema: 出力の型。None なら日記の型（DIARY_SCHEMA）
+            max_tokens: 応答の上限のトークン数。None なら作ったときの値
 
         Returns:
             (応答の本文, {"usage": ..., "timings": ...})
         """
+        name = "diary" if schema is None else "personas"
         body: dict[str, Any] = {
             "model": self.model, "messages": messages, "seed": seed,
-            "temperature": self.temperature, "top_p": self.top_p, "max_tokens": self.max_tokens,
+            "temperature": self.temperature, "top_p": self.top_p,
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
             "response_format": {"type": "json_schema",
-                                "json_schema": {"name": "diary", "strict": True, "schema": DIARY_SCHEMA}},
+                                "json_schema": {"name": name, "strict": True, "schema": schema or DIARY_SCHEMA}},
             **self.extra,
         }
         req = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"),
@@ -231,8 +277,13 @@ class FakeChat:
     def __init__(self, target: npt.NDArray[np.float64]) -> None:
         self.hourly = hourly_mean(target)
 
-    def chat(self, messages: list[dict[str, str]], seed: int) -> tuple[str, dict[str, Any]]:
-        """1 時間ごとに活動を 1 つ引き、同じ活動が続く区間をまとめて JSON にする"""
+    def chat(self, messages: list[dict[str, str]], seed: int, schema: dict[str, Any] | None = None,
+             max_tokens: int | None = None) -> tuple[str, dict[str, Any]]:
+        """日記なら 1 時間ごとに活動を 1 つ引いて JSON にする。人物像の一覧なら、番号だけの偽の説明を返す"""
+        if schema is not None:
+            n = int(schema["properties"]["personas"]["minItems"])
+            return json.dumps({"personas": [{"description": f"Fake person {k} (seed {seed})."} for k in range(n)]}), \
+                {"usage": {}, "timings": {}}
         rng = np.random.default_rng(seed)
         row = np.empty(tg.NUM_SLOTS, dtype=np.int8)
         for h in range(24):
@@ -552,13 +603,65 @@ def group_text(d: int) -> str:
     return f"a {SEX_TEXT[g]} {AGE_TEXT[a]} living in Japan {EMPLOY_TEXT[e]}"
 
 
-def build_messages(d: int, memory: str, rates_first: str = "") -> list[dict[str, str]]:
-    """1 人ぶんのプロンプトを作る。並びは 依頼 → 人物 → 時刻別行動者率初回から見せ → メモリ
+def persona_menu_messages(d: int, n_personas: int) -> list[dict[str, str]]:
+    """群 d の人物像の一覧を書かせるプロンプト。平日の過ごし方が互いに違う人を、よくある人も少ない人も含めて挙げさせる"""
+    user = [f"List {n_personas} different kinds of people who are {group_text(d)}.",
+            "Choose them so that their usual weekdays differ from each other, for example in working or school hours,",
+            "commuting, housework, and evening activities. Include both common and less common kinds of people in this group.",
+            "For each, write one or two sentences about who the person is and what a usual weekday looks like.",
+            "",
+            'Output format: a JSON object with a list named "personas". Each item has "description".']
+    return [{"role": "system", "content": PERSONA_SYSTEM_PROMPT}, {"role": "user", "content": "\n".join(user)}]
+
+
+def persona_menu(client: Chat, d: int, n_personas: int, seed: int, max_tries: int) -> tuple[list[str], str]:
+    """群 d の人物像を LLM に n_personas 人ぶん書かせる（群ごとに 1 回）
+
+    Args:
+        client: LLM への問い合わせ
+        d: 群の番号
+        n_personas: 書かせる人数
+        seed: 種。try 回目は seed · 100000 + 99990 + try を使う（日記の種と重ならない）
+        max_tries: 形式が正しくないときにやり直す回数の上限
+
+    Returns:
+        (人物像の説明の並び, 採用した応答の本文)
+    """
+    messages = persona_menu_messages(d, n_personas)
+    problem = ""
+    for tries in range(max_tries):
+        content, _ = client.chat(messages, seed * 100000 + 99990 + tries, schema=persona_schema(n_personas),
+                                 max_tokens=PERSONA_MAX_TOKENS)
+        try:
+            items = json.loads(content)["personas"]
+            personas = [str(item["description"]).strip() for item in items]
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
+            problem = f"形式が違う（{e}）"
+            continue
+        if len(personas) == n_personas and all(personas):
+            return personas, content
+        problem = f"人数が {len(personas)} 人、または空の説明がある"
+    raise RuntimeError(f"群 {d} の人物像: {max_tries} 回やり直しても形式が直らない（{problem}）")
+
+
+def persona_order(n_people: int, n_personas: int, seed: int, d: int) -> npt.NDArray[np.intp]:
+    """i 人目に添える人物像の番号。人物像を 1 周ずつ並べ替えてつなぐので、どの人物像もほぼ同じ回数使う
+
+    乱数は (seed, d, 77) から作る。条件によらず同じ並びになるので、none と memory_person を人物像で対にして比べられる。
+    """
+    rng = np.random.default_rng([seed, d, 77])
+    rounds = -(-n_people // n_personas)
+    return np.concatenate([rng.permutation(n_personas) for _ in range(rounds)])[:n_people].astype(np.intp)
+
+
+def build_messages(d: int, memory: str, rates_first: str = "", persona: str = "") -> list[dict[str, str]]:
+    """1 人ぶんのプロンプトを作る。並びは 依頼 → 人物 → 人物像 → 時刻別行動者率初回から見せ → メモリ
 
     Args:
         d: 群の番号
         memory: メモリの文章。メモリなしのときは空文字
         rates_first: rates_first_text の文章。見せないときは空文字
+        persona: この人の人物像（persona_menu の 1 つ）。添えないときは空文字
 
     Returns:
         system と user のメッセージ
@@ -566,6 +669,8 @@ def build_messages(d: int, memory: str, rates_first: str = "") -> list[dict[str,
     user = ["Write the diary of one person for a weekday (Monday to Friday) in October 2021.",
             f"Person: {group_text(d)}.",
             "Write one individual from this group."]
+    if persona:
+        user.append(f"About this individual (a usual weekday for them; today may differ): {persona}")
     if rates_first:
         user += ["", rates_first]
     if memory:
@@ -576,8 +681,8 @@ def build_messages(d: int, memory: str, rates_first: str = "") -> list[dict[str,
 def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np.float64],
                    part: npt.NDArray[np.float64], client: Chat, seed: int, top_k: int, min_gap: float, warmup: int,
                    max_tries: int, log_path: Path,
-                   person_lines: int = 5,
-                   rates_first: str = "") -> tuple[npt.NDArray[np.int8], list[list[dict[str, Any]]]]:
+                   person_lines: int = 5, rates_first: str = "",
+                   personas: list[str] | None = None) -> tuple[npt.NDArray[np.int8], list[list[dict[str, Any]]]]:
     """1 群ぶんを 1 人ずつ生成する。書いた活動スケジュールは確定で、後から直さない
 
     Args:
@@ -595,6 +700,7 @@ def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np
         log_path: 1 人 1 行の記録の書き出し先（jsonl）
         person_lines: memory_person の日次の条件の数の上限
         rates_first: rates_first_text の文章。空でなければ、warmup の間も含めて 1 人目から毎回見せる
+        personas: 人物像の一覧（persona_menu）。None でなければ、persona_order の順に 1 人に 1 つ添える
 
     Returns:
         X (N, 96) int8 と、人ごとに付けた条件の並び（memory_person 以外は空の並び）
@@ -603,6 +709,7 @@ def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np
     told = np.zeros((n_people, tg.NUM_ACT20), dtype=np.int8)
     conditions: list[list[dict[str, Any]]] = []
     rng = np.random.default_rng([seed, d, CONDITIONS.index(condition)])
+    order = persona_order(n_people, len(personas), seed, d) if personas else None
     with open(log_path, "w", encoding="utf-8") as log:
         for i in range(n_people):
             memory = ""
@@ -620,7 +727,9 @@ def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np
                 if c["kind"] in ("not", "do"):
                     told[i, c["activity"]] = 1 if c["kind"] == "do" else -1
             conditions.append(conds)
-            messages = build_messages(d, memory, rates_first)
+            persona_index = int(order[i]) if order is not None else -1
+            persona = personas[persona_index] if personas and order is not None else ""
+            messages = build_messages(d, memory, rates_first, persona)
             row, problem, content, meta, tries = None, "", "", {}, 0
             t0 = time.time()
             while row is None:
@@ -637,7 +746,8 @@ def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np
             sec = time.time() - t0
             log.write(json.dumps({"group": d, "condition": condition, "i": i, "tries": tries, "repaired": bool(problem),
                                   "problem": problem, "seconds": round(sec, 2),
-                                  "rates_first_shown": bool(rates_first), "memory": memory,
+                                  "rates_first_shown": bool(rates_first), "persona_index": persona_index,
+                                  "persona": persona, "memory": memory,
                                   "conditions": conds, "content": content, **meta}, ensure_ascii=False) + "\n")
             log.flush()
             print(f"[llm] 群 {d:02d} {condition:<13} {i + 1:>4}/{n_people}  {sec:6.1f} 秒  try {tries}"
@@ -661,6 +771,8 @@ def main() -> None:
                     help="群の時刻別行動者率の要点を 1 人目から毎回プロンプトに載せる")
     ap.add_argument("--rates-first-min-share", type=float, default=0.05,
                     help="時刻別行動者率初回から見せに挙げる活動の割合の下限（1 時間平均）")
+    ap.add_argument("--personas", type=int, default=0,
+                    help="群ごとに LLM に書かせる人物像の数。1 人に 1 つ添える（0 なら添えない）")
     ap.add_argument("--base-url", default="http://127.0.0.1:8080", help="OpenAI 互換のサーバーの URL")
     ap.add_argument("--model-tag", default="dry", help="保存名に入れるモデルの呼び名（例 gemma4-12b）")
     ap.add_argument("--temperature", type=float, default=1.0)
@@ -676,8 +788,11 @@ def main() -> None:
     if out_dir.exists() and any(out_dir.iterdir()):
         raise SystemExit(f"{out_dir} に既に出力がある（取り違え防止）。--tag を変えるか、フォルダを消してから回す")
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "args.json").write_text(json.dumps({**vars(args), "system_prompt": SYSTEM_PROMPT}, indent=2,
-                                                  ensure_ascii=False), encoding="utf-8")
+    prompts = {"system_prompt": SYSTEM_PROMPT}
+    if args.personas:
+        prompts["persona_system_prompt"] = PERSONA_SYSTEM_PROMPT
+    (out_dir / "args.json").write_text(json.dumps({**vars(args), **prompts}, indent=2, ensure_ascii=False),
+                                       encoding="utf-8")
 
     rates20, part20 = tg.load_rates20(), tg.load_participation20()
     summary: list[dict[str, Any]] = []
@@ -688,16 +803,25 @@ def main() -> None:
         rates_first = rates_first_text(target, args.rates_first_min_share) if args.show_rates_first else ""
         if rates_first:
             (out_dir / f"group{d:02d}_rates_first.txt").write_text(rates_first + "\n", encoding="utf-8")
+        client: Chat = FakeChat(target) if args.dry_run else ServerChat(
+            args.base_url, args.model_tag, args.temperature, args.top_p, args.max_tokens,
+            json.loads(args.extra_json))
+        personas: list[str] | None = None
+        if args.personas:
+            personas, content = persona_menu(client, d, args.personas, args.seed, args.max_tries)
+            (out_dir / f"group{d:02d}_personas.json").write_text(json.dumps(
+                {"group": d, "personas": personas, "messages": persona_menu_messages(d, args.personas),
+                 "content": content}, indent=2, ensure_ascii=False), encoding="utf-8")
+            print(f"[llm] 群 {d:02d} 人物像 {len(personas)} 人: {personas[0][:80]} ...", flush=True)
         for condition in args.conditions:
-            client: Chat = FakeChat(target) if args.dry_run else ServerChat(
-                args.base_url, args.model_tag, args.temperature, args.top_p, args.max_tokens,
-                json.loads(args.extra_json))
             t0 = time.time()
             X, conditions = generate_group(d, condition, args.N, target, part20[d], client, args.seed, args.top_k,
                                            args.min_gap, args.warmup, args.max_tries,
-                                           out_dir / f"group{d:02d}_{condition}.jsonl", args.person_lines, rates_first)
+                                           out_dir / f"group{d:02d}_{condition}.jsonl", args.person_lines, rates_first,
+                                           personas)
             np.savez_compressed(out_dir / f"group{d:02d}_{condition}.npz", X=X)
-            key = {"stem": stem, "group": d, "condition": condition, "show_rates_first": bool(rates_first)}
+            key = {"stem": stem, "group": d, "condition": condition, "show_rates_first": bool(rates_first),
+                   "personas": args.personas}
             follow = follow_rates(X, conditions) if condition == "memory_person" else {}
             summary.append({**key, "n_people": args.N, **evaluate(X, target, part20[d]), **follow,
                             "minutes": (time.time() - t0) / 60})
