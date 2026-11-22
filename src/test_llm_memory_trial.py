@@ -23,8 +23,10 @@ llm_memory_trial.py・schedule_metrics.py・score_pools.py と写し 3 つの単
        添え、プロンプトと jsonl に載る。人物像を添えないときのプロンプトは変わらない
     q. 選び直しの絞り込みと出どころの数の曲線（pool_coverage）: --llm-conditions で指定の条件だけを読み、k 個の出どころの
        組は重複せず、組が少なければすべて測る。出どころ 1 個（100 本から 100 人）なら、その出どころの誤差そのものになる
+    r. MIP の選び直し（mip_select）: 行列に選んだ 100 人の値を入れると制約をすべて満たし、目的の係数との積が objective_value と
+       一致する。highspy があれば、MIP が目標を作った 100 人を見つけ（目的 0）、今の手順より悪くならず、LP の重みは MIP 以下
 
-g と j は DomainTransfer_trial が無い端末では飛ばす。場所は環境変数 DOMAIN_TRANSFER_ROOT で指定できる。
+g と j は DomainTransfer_trial が無い端末では飛ばす。r の後半は highspy が無い端末では飛ばす。場所は環境変数 DOMAIN_TRANSFER_ROOT で指定できる。
 
     .venv/bin/python src/test_llm_memory_trial.py
 """
@@ -43,6 +45,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import compare_models as cm  # noqa: E402
 import llm_memory_trial as trial  # noqa: E402
+import mip_select as ms  # noqa: E402
 import pool_coverage as pc  # noqa: E402
 import rewrite_trial as rw  # noqa: E402
 import schedule_metrics as sm  # noqa: E402
@@ -626,6 +629,42 @@ def test_source_curve() -> None:
           f"2 回 {np.mean([r['rate_mae_pt'] for r in selected[3:]]):.3f} pt）")
 
 
+def test_mip_select() -> None:
+    """r. MIP の行列が目的と制約を正しく表し、MIP が目標を作った 100 人を見つける"""
+    rates20 = tg.load_rates20()
+    planted = _fake_rows(rates20[5], 100, seed=1)         # 目標を作る 100 人
+    other = _fake_rows(rates20[0], 300, seed=2)
+    X = np.concatenate([planted, other])
+    target, part = sm.slot_rates(planted), sm.participation(planted)
+    R, present = pc.person_rates(X)
+    rng = np.random.default_rng(0)
+    for objective in pc.OBJECTIVES:
+        goal = pc.make_goal(target, part, objective, 0.5, 100)
+        model = ms.build_model(R, present, goal, 100, integer=True)
+        col_of = np.repeat(np.arange(len(model.cost)), np.diff(model.starts))
+        for idx in (np.arange(100), np.sort(rng.choice(len(X), 100, replace=False))):
+            v = ms.column_values(R, present, goal, 100, ms.indicator(len(X), idx))
+            act = np.zeros(len(model.row_lower))
+            np.add.at(act, model.index, model.value * v[col_of])
+            assert np.all(act >= model.row_lower - 1e-9) and np.all(act <= model.row_upper + 1e-9), "制約を満たす"
+            w = ms.indicator(len(X), idx) / 100
+            assert np.isclose(model.cost @ v, float(pc.objective_value(w @ R, w @ present, goal))), \
+                f"{objective}: 目的の係数との積が objective_value と同じ"
+    if importlib.util.find_spec("highspy") is None:
+        print("r. MIP の選び直し: 行列の検算だけ OK（highspy が無いので解くところは飛ばした）")
+        return
+    goal = pc.make_goal(target, part, "sum", 1.0, 100)
+    idx_heur = ms.heuristic_pick(R, present, goal, 100, 3, rng)
+    w_heur = ms.indicator(len(X), idx_heur) / 100
+    idx_mip, sol = ms.mip_pick(R, present, goal, 100, time_limit=60, start_idx=idx_heur)
+    assert len(idx_mip) == 100 and sol.objective < 1e-6, f"目標を作った 100 人を見つける（目的 {sol.objective:.4f}）"
+    assert sol.objective <= float(pc.objective_value(w_heur @ R, w_heur @ present, goal)) + 1e-9
+    _, sol_lp = ms.lp_weights(R, present, goal, 100, time_limit=60)
+    assert sol_lp.objective <= sol.objective + 1e-9, "LP の重みは MIP 以下"
+    print(f"r. MIP の選び直し: OK（目的 {sol.objective:.5f}、目標を作った 100 人から {int((idx_mip < 100).sum())} 人、"
+          f"{sol.status}・{sol.seconds:.1f} 秒）")
+
+
 def main() -> None:
     """全テストを順に実行する"""
     test_segments_to_slots()
@@ -645,6 +684,7 @@ def main() -> None:
     test_compare_models()
     test_personas()
     test_source_curve()
+    test_mip_select()
     print("すべて OK")
 
 
