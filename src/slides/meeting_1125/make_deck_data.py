@@ -29,10 +29,11 @@ flowchart TD
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -154,20 +155,50 @@ def timing() -> dict[str, dict[str, float]]:
     return out
 
 
+# ---------------------------------------------------------------- 表から値を取り出す
+# ★pandas の型はここで絞る。df[mask] や row[col] はスタブ上 union なので、cast で DataFrame・Series・float にする
+
+def _rows(df: pd.DataFrame, **equal: object) -> pd.DataFrame:
+    """列の値が equal（列名 = 値）にすべて一致する行を返す。"""
+    mask = pd.Series(True, index=df.index)
+    for col, value in equal.items():
+        mask &= cast(pd.Series, df[col]) == value
+    return cast(pd.DataFrame, df.loc[mask])
+
+
+def _one(df: pd.DataFrame, what: str, **equal: object) -> pd.Series:
+    """equal に一致するちょうど 1 行を返す。
+
+    Args:
+        df: 読み込んだ CSV。
+        what: 止めるときに出す表の名前。
+        **equal: 列名 = 値。
+
+    Raises:
+        RuntimeError: 一致する行が 1 行でないとき。
+    """
+    hit = _rows(df, **equal)
+    if len(hit) != 1:
+        raise RuntimeError(f"{what} に {equal} の行が {len(hit)} 行ある")
+    return cast(pd.Series, hit.iloc[0])
+
+
+def _num(row: pd.Series, col: str) -> float:
+    """1 行から数値を取り出す（空欄は NaN）。"""
+    return float(cast(float, row[col]))
+
+
 # ---------------------------------------------------------------- 集計表との MAE
 
 def _score_row(df: pd.DataFrame, label: str, group: int, resolution: str) -> pd.Series:
     """採点 CSV から 1 行を取り出す。ちょうど 1 行でなければ止める。"""
-    hit = df[(df["label"] == label) & (df["group"] == group) & (df["resolution"] == resolution)]
-    if len(hit) != 1:
-        raise RuntimeError(f"{label} 群 {group} {resolution} の行が {len(hit)} 行ある")
-    return hit.iloc[0]
+    return _one(df, "採点 CSV", label=label, group=group, resolution=resolution)
 
 
 def _pair(row: pd.Series) -> dict[str, float | None]:
-    """時刻別行動者率の MAE（rate）と行動者率の MAE（part）。"""
-    part = row["part_mae_pt"]
-    return {"rate": float(row["rate_mae_pt"]), "part": None if pd.isna(part) else float(part)}
+    """時刻別行動者率の MAE（rate）と行動者率の MAE（part）。行動者率が空欄なら None。"""
+    part = _num(row, "part_mae_pt")
+    return {"rate": _num(row, "rate_mae_pt"), "part": None if math.isnan(part) else part}
 
 
 def fit_tables() -> dict[str, Any]:
@@ -188,21 +219,19 @@ def fit_tables() -> dict[str, Any]:
         key = str(g)
         prop20 = _score_row(vs, LABEL_PROPOSED, g, "act20")
         prop12 = _score_row(vs, LABEL_PROPOSED, g, "common12")
-        sm = summary[(summary["group"] == g) & (summary["method"] == "greedy_swap")]
-        if len(sm) != 1:
-            raise RuntimeError(f"summary.csv に群 {g} の greedy_swap が {len(sm)} 行ある")
-        fit20["floor"][key] = {"rate": float(sm.iloc[0]["floor_rate_pt"]), "part": float(sm.iloc[0]["floor_part_pt"])}
+        sm = _one(summary, "persona_only_floor/summary.csv", group=g, method="greedy_swap")
+        fit20["floor"][key] = {"rate": _num(sm, "floor_rate_pt"), "part": _num(sm, "floor_part_pt")}
         fit20["proposed"][key] = _pair(prop20)
         fit20["llm_only"][key] = _pair(_score_row(s1117, LABEL_LLM_ONLY, g, "act20"))
         fit20["sa"][key] = _pair(_score_row(vs, LABEL_SA, g, "act20"))
-        fit12["floor"][key] = {"rate": float(prop12["floor_mae_pt"]), "part": None}
+        fit12["floor"][key] = {"rate": _num(prop12, "floor_mae_pt"), "part": None}
         fit12["proposed"][key] = _pair(prop12)
         fit12["sa"][key] = _pair(_score_row(vs, LABEL_SA, g, "common12"))
         fit12["pre"][key] = _pair(_score_row(vs, LABEL_PRE, g, "common12"))
         fit12["fine"][key] = _pair(_score_row(vs, LABEL_FINE, g, "common12"))
         rows = [_score_row(gen, LABEL_GEN.format(seed=s), g, "act20") for s in SEEDS]
-        rate = np.array([r["rate_mae_pt"] for r in rows], dtype=float)
-        part = np.array([r["part_mae_pt"] for r in rows], dtype=float)
+        rate = np.array([_num(r, "rate_mae_pt") for r in rows])
+        part = np.array([_num(r, "part_mae_pt") for r in rows])
         gen_only[key] = {"rate_mean": float(rate.mean()), "rate_sd": float(rate.std(ddof=1)),
                          "part_mean": float(part.mean()), "part_sd": float(part.std(ddof=1)), "n_runs": len(rows)}
     return {"fit20": fit20, "fit12": fit12, "gen_only": gen_only}
@@ -217,34 +246,32 @@ def mip_reach() -> dict[str, Any]:
     下界が 0 のまま 120 秒で打ち切ったものは「未確定」と数える。
 
     Returns:
-        objective[群] = {"greedy_swap", "mip", "mip_status"}、reach[群][回数] = {"n", "reached", "unreachable", "undetermined"}。
+        objective[群] = {"greedy_swap", "mip", "mip_status"}、reach[群][回数] = {"n", "reached", "unreachable", "undetermined"}、
+        time_limit（MIP の打ち切りの秒数）、repeats（回数ごとの組の数）。
     """
+    args = json.loads((MIP_DIR / "args.json").read_text(encoding="utf-8"))
     summary = pd.read_csv(MIP_DIR / "summary.csv")
     curve = pd.read_csv(MIP_DIR / "source_curve.csv")
     objective: dict[str, dict[str, Any]] = {}
     reach: dict[str, dict[str, dict[str, int]]] = {}
     for g in GROUPS:
-        sel = summary[(summary["group"] == g) & (summary["objective"] == "floor")]
-        gs = sel[sel["method"] == "greedy_swap"]
-        mp = sel[sel["method"] == "mip"]
-        if len(gs) != 1 or len(mp) != 1:
-            raise RuntimeError(f"mip の summary.csv に群 {g} の floor の行がそろっていない")
-        objective[str(g)] = {"greedy_swap": float(gs.iloc[0]["objective_value"]),
-                             "mip": float(mp.iloc[0]["objective_value"]),
-                             "mip_status": str(mp.iloc[0]["status"]),
-                             "n_candidates": int(mp.iloc[0]["n_candidates"])}
+        gs = _one(summary, "mip_select の summary.csv", group=g, objective="floor", method="greedy_swap")
+        mp = _one(summary, "mip_select の summary.csv", group=g, objective="floor", method="mip")
+        objective[str(g)] = {"greedy_swap": _num(gs, "objective_value"), "mip": _num(mp, "objective_value"),
+                             "mip_status": str(mp["status"]), "n_candidates": int(_num(mp, "n_candidates"))}
         reach[str(g)] = {}
         for n_src in (4, 5):
-            c = curve[(curve["group"] == g) & (curve["n_sources"] == n_src) & (curve["method"] == "mip")]
-            reached = c["reached"].astype(bool)
-            bound_pos = c["bound"].fillna(0.0) > 1e-9
-            reach[str(g)][str(n_src)] = {"n": int(len(c)), "reached": int(reached.sum()),
+            c = _rows(curve, group=g, n_sources=n_src, method="mip")
+            reached = cast(pd.Series, c["reached"]).astype(bool).to_numpy()
+            bound_pos = (cast(pd.Series, c["bound"]).fillna(0.0) > 1e-9).to_numpy()
+            reach[str(g)][str(n_src)] = {"n": len(c), "reached": int(reached.sum()),
                                          "unreachable": int((~reached & bound_pos).sum()),
                                          "undetermined": int((~reached & ~bound_pos).sum())}
         # 6 回（600 人分）は組が 1 つだけ。summary の MIP の目的が 0 なら届いた
         reach[str(g)]["6"] = {"n": 1, "reached": int(objective[str(g)]["mip"] <= 1e-9),
                               "unreachable": 0, "undetermined": 0}
-    return {"objective": objective, "reach": reach}
+    return {"objective": objective, "reach": reach, "time_limit": float(args["time_limit"]),
+            "repeats": int(args["repeats"])}
 
 
 # ---------------------------------------------------------------- うまくいかなかった点
@@ -259,16 +286,14 @@ def evening_personal_care() -> dict[str, Any]:
     for g in GROUPS:
         rec: dict[str, Any] = {}
         for name, set_label in sets.items():
-            row = pc[(pc["group"] == g) & (pc["set"] == set_label)]
-            if len(row) != 1:
-                raise RuntimeError(f"personal_care.csv に群 {g} の {set_label} が {len(row)} 行ある")
-            rec[name] = [float(row.iloc[0][f"h{h:02d}"]) for h in hours]
-            rec[name + "_participation"] = float(row.iloc[0]["participation_pct"])
-        m = mm[mm["group"] == g].iloc[0]
-        rec["n_diaries"] = int(m["n_diaries"])
-        rec["memory_too_few_evening"] = int(m["n_too_few_evening"])
-        rec["condition_does_not"] = int(m["n_does_not"])
-        rec["condition_do_evening"] = int(m["n_do_evening"])
+            row = _one(pc, "personal_care.csv", group=g, set=set_label)
+            rec[name] = [_num(row, f"h{h:02d}") for h in hours]
+            rec[name + "_participation"] = _num(row, "participation_pct")
+        m = _one(mm, "memory_mentions.csv", group=g)
+        rec["n_diaries"] = int(_num(m, "n_diaries"))
+        rec["memory_too_few_evening"] = int(_num(m, "n_too_few_evening"))
+        rec["condition_does_not"] = int(_num(m, "n_does_not"))
+        rec["condition_do_evening"] = int(_num(m, "n_do_evening"))
         out[str(g)] = rec
     return out
 
@@ -282,10 +307,8 @@ def rates_first_sleep() -> dict[str, float]:
     slots = slice((6 - 4) * 4, (7 - 4) * 4)   # 04:00 起点の 96 スロットで 06:00〜07:00
     generated = float((X[:, slots] == 0).mean() * 100)
     res = pd.read_csv(SELECT_DIR / "residual.csv")
-    hit = res[(res["group"] == 5) & (res["activity"] == "Sleep") & (res["hour"] == "06:00-07:00")]
-    if len(hit) != 1:
-        raise RuntimeError("residual.csv に群 5 の 06:00〜07:00 の睡眠が無い")
-    return {"generated_pct": generated, "survey_pct": float(hit.iloc[0]["survey_pct"]), "n": int(len(X))}
+    hit = _one(res, "residual.csv", group=5, activity="Sleep", hour="06:00-07:00")
+    return {"generated_pct": generated, "survey_pct": _num(hit, "survey_pct"), "n": int(len(X))}
 
 
 # ---------------------------------------------------------------- 例の人
@@ -390,7 +413,7 @@ def main() -> None:
         "settings": [rel(Path(str(RUN_DIR).format(seed=s)) / "args.json") for s in SEEDS] + [rel(SELECT_DIR / "args.json")],
         "fit": [rel(SCORES / f) for f in ("scores_vs_sa_lstm.csv", "scores_1117_sa.csv", "scores_persona_only.csv")]
                + [rel(SELECT_DIR / "summary.csv")],
-        "mip": [rel(MIP_DIR / "summary.csv"), rel(MIP_DIR / "source_curve.csv")],
+        "mip": [rel(MIP_DIR / "args.json"), rel(MIP_DIR / "summary.csv"), rel(MIP_DIR / "source_curve.csv")],
         "personal_care": [rel(OUT / "persona_seeds" / "personal_care.csv"),
                           rel(OUT / "persona_seeds" / "memory_mentions.csv")],
         "rates_first_sleep": [rel(OUT / "llm_memory_trial" / "llm_gemma4-12b_N100_seed42_rates_first" / "group05_none.npz"),

@@ -24,13 +24,14 @@ from __future__ import annotations
 import copy
 from collections.abc import Sequence
 
-from lxml import etree
 from pptx.dml.color import RGBColor
 from pptx.enum.dml import MSO_LINE_DASH_STYLE
 from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
+from pptx.oxml.xmlchemy import OxmlElement
 from pptx.presentation import Presentation
+from pptx.shapes.autoshape import Shape
 from pptx.slide import Slide
 from pptx.util import Inches, Pt
 
@@ -82,7 +83,8 @@ def set_font(run_font, size: float, bold: bool = False, color: RGBColor = BLACK)
     r_pr = run_font._rPr
     ea = r_pr.find(qn("a:ea"))
     if ea is None:
-        ea = etree.SubElement(r_pr, qn("a:ea"))
+        ea = OxmlElement("a:ea")
+        r_pr.append(ea)          # a:latin の後ろに置く（name を先に入れているので順番は保たれる）
     ea.set("typeface", FONT)
 
 
@@ -145,7 +147,7 @@ def fill_body_placeholder(slide: Slide, items: Sequence[tuple[str, int]]) -> Non
         RuntimeError: 本文の枠が無いとき。
     """
     body = next((ph for ph in slide.placeholders if ph.placeholder_format.idx == 1), None)
-    if body is None:
+    if not isinstance(body, Shape):
         raise RuntimeError("本文の枠が無いスライド")
     tf = body.text_frame
     tf.clear()   # 1 段落目だけを残し、その中の文字を消す
@@ -246,7 +248,8 @@ def add_table(slide: Slide, rows: Sequence[Sequence[str]], left: float, top: flo
     tbl_pr = shape._element.graphic.graphicData.tbl.tblPr
     style = tbl_pr.find(qn("a:tableStyleId"))
     if style is None:
-        style = etree.SubElement(tbl_pr, qn("a:tableStyleId"))
+        style = OxmlElement("a:tableStyleId")
+        tbl_pr.append(style)
     style.text = TABLE_STYLE_ID
     table = shape.table
     for j, w in enumerate(col_widths):
@@ -389,7 +392,8 @@ def add_arrow(slide: Slide, x1: float, y1: float, x2: float, y2: float,
     if dashed:
         conn.line.dash_style = MSO_LINE_DASH_STYLE.DASH
     ln = conn.line._get_or_add_ln()
-    tail = etree.SubElement(ln, qn("a:tailEnd"))
+    tail = OxmlElement("a:tailEnd")
+    ln.append(tail)              # a:ln の子の最後（塗り・破線の後ろ）に置く
     tail.set("type", "triangle")
     tail.set("w", "med")
     tail.set("len", "med")
@@ -398,16 +402,17 @@ def add_arrow(slide: Slide, x1: float, y1: float, x2: float, y2: float,
 def add_label(slide: Slide, text: str, left: float, top: float, width: float, height: float,
               size: float = 18, bold: bool = False, align: PP_ALIGN = PP_ALIGN.LEFT,
               color: RGBColor = BLACK) -> None:
-    """枠の無い 1 行の文字を置く。"""
+    """枠の無い文字を置く。text の改行（\\n）で段落を分ける。"""
     box = slide.shapes.add_textbox(Inches(left), Inches(top), Inches(width), Inches(height))
     tf = box.text_frame
     tf.word_wrap = True
     tf.margin_left = tf.margin_right = Inches(0.02)
-    para = tf.paragraphs[0]
-    para.alignment = align
-    run = para.add_run()
-    run.text = text
-    set_font(run.font, size, bold=bold, color=color)
+    for k, line in enumerate(text.split("\n")):
+        para = tf.paragraphs[0] if k == 0 else tf.add_paragraph()
+        para.alignment = align
+        run = para.add_run()
+        run.text = line
+        set_font(run.font, size, bold=bold, color=color)
 
 
 def add_day_chart(slide: Slide, slots: Sequence[int], left: float, top: float, label_w: float,
