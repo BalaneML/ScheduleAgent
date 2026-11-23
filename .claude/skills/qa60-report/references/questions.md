@@ -1,9 +1,9 @@
 # 質問一覧（論文 L 用に改良した 60QA）
 
-- **版：** 2026-11-18（論文 P 用の 2026-11-16 版を、論文 L 用に書き換えた）
+- **版：** 2026-11-23（4-8e・4-8f を足した）。2026-11-18 版は、論文 P 用の 2026-11-16 版を論文 L 用に書き換えたもの
 - **元：** 慶應義塾大学 杉浦孔明研究室「60 Questions & Answers 公開版」（7 章 60 問）
 - **論文 L：** LLM（オープンウェイト）に活動スケジュールを 1 人ずつ書かせ、生成済みの集計と集計表の差をメモリとして次の人に渡し、社会生活基本調査 2021 の集計表に合わせる。個票は使わない
-- **本研究用：** 8 章 73 問。元の 60 問のうち 41 問をそのまま残し、18 問の文言を変え、1 問を削り、12 問を足した。4-8 は構成要素ごとに a〜c に分けたので、ID は 73 個になる。2-2 は元のシートのまま 1 問にしてあり、報告書を書くときに関連分野の数だけ 2-2a、2-2b、… と増やす。変更の理由は [changes-from-original.md](changes-from-original.md)
+- **本研究用：** 8 章 75 問。元の 60 問のうち 41 問をそのまま残し、18 問の文言を変え、1 問を削り、12 問を足した。4-8 は構成要素ごとに a〜c・e・f に分けたので（d は論文 P の版で削った ID なので使わない）、ID は 75 個になる。2-2 は元のシートのまま 1 問にしてあり、報告書を書くときに関連分野の数だけ 2-2a、2-2b、… と増やす。変更の理由は [changes-from-original.md](changes-from-original.md)
 - **ID：** 元のシートと同じ番号を使う。足した質問は各章の末尾の番号にした
 
 ## 列の読み方
@@ -79,12 +79,14 @@
 | 4-2 | 実験 | 提案手法で行った主たる拡張は、上記の既存手法以外にも広く適用可能であることを説明せよ / Explain that the major extension is widely applicable to other methods. | メモリが LLM に求める条件を書き、LLM を替えた実験（Gemma 4・Qwen3.8 など）と、合わせる集計表を替えた実験の結果で支える。効かなかった LLM と条件も書く | 設・結 |
 | 4-3 | 全体 | 提案手法と既存手法の違いを箇条書きせよ / List the differences between the proposed method and the conventional methods | SA・個票で学ぶ生成モデル（2 段階学習を含む）・LLMSynthor との違いを 1 行ずつ | 2-5 |
 | 4-4 | 全体 | 提案手法の構造を示せ（図） / Explain the structure of the method. | Mermaid。1 人分の生成からメモリの更新までを描く。変数名はコードと同じにする | コ（`README.md` の図・`generate_group`） |
-| 4-5 | 全体 | 提案手法は何個の主要な構成要素を持つか？各々の名称を示せ / How many main components does the proposed method have? | 3 つ：LLM による 1 人分の生成、メモリ（集計の差の文章化）、確定して足す逐次の生成。構成を変えたら 4-8 の枝番も直す | コ |
+| 4-5 | 全体 | 提案手法は何個の主要な構成要素を持つか？各々の名称を示せ / How many main components does the proposed method have? | 5 つ：LLM による 1 人分の生成、メモリ（集計の差の文章化と 1 人ぶんの条件）、確定して足す逐次の生成、人物像の生成、候補からの選び直し。構成を変えたら 4-8 の枝番も直す | コ |
 | 4-6 | 全体 | 入力を数式記号を用いて説明せよ。各入力はそれぞれ何次元か？ / Define the input to the proposed method. | 群 $d$（28 群）、時刻別行動者率 $A^{*}_{d}$（20 × 96）、人数 $N$。日次行動者率（20）は評価だけに使う | コ（`target`・`part`） |
 | 4-7 | 全体 | 群・時刻・活動を LLM にどう伝え、LLM の出力をどうスロットに直したか？ / How are the group, time, and activities given to the LLM, and how is the output converted to slots? | 群は英語の文、活動は調査票 A の英語の表記、出力は「活動名と終わりの時刻」の並びを JSON の型で縛る。スロットへの変換の規則を書く | コ（`group_text`・`build_messages`・`segments_to_slots`） |
 | 4-8a | 全体 | 構成要素 1（LLM による 1 人分の生成）の motivation・役割・入出力・構造を説明せよ / Explain the motivation, role, input-output, and structure of the first component. | 順序・継続時間を LLM の知識から取る。入力はプロンプト、出力は 1 人分の活動スケジュール | コ（`build_messages`・`Chat`） |
 | 4-8b | 全体 | 構成要素 2（メモリ）の motivation・役割・入出力・構造を説明せよ | 生成済みの集計と集計表の差のうち、不足・超過それぞれ大きい箇所を英語の文にする | コ（`memory_text`） |
 | 4-8c | 全体 | 構成要素 3（確定して足す逐次の生成）の motivation・役割・入出力・構造を説明せよ | 書いた人は直さずに確定し、次の人のメモリに入れる。warmup の人数まではメモリを渡さない | コ（`generate_group`） |
+| 4-8e | 全体 | 構成要素 4（人物像の生成）の motivation・役割・入出力・構造を説明せよ | 群ごとに LLM が平日の過ごし方の違う人物像を書き、1 人に 1 つ添える。割合は選び直しに任せ、候補の型を広げる役だけを持つ | コ（`persona_menu`・`persona_order`） |
+| 4-8f | 全体 | 構成要素 5（候補からの選び直し）の motivation・役割・入出力・構造を説明せよ | 種を変えて書いた候補から、各表の床を超えた分だけを罰する目的で $n$ 人を選ぶ。目的を数式で書き、選び方が最適からどれだけ離れているかも書く | コ（`pool_coverage.py` の `make_goal`・`greedy_pick`・`swap_refine`、`mip_select.py`） |
 | 4-9 | 全体 | 生成と集計量を数式で定義せよ。4-8 で定義済みの記号を用いよ / Define the generation and the aggregate. | $x_i \sim \mathrm{LLM}(\cdot \mid d, m_{i-1})$ と、生成済み $i$ 人の時刻別行動者率 $\tilde{A}_{d}$ | コ（`slot_rates`） |
 | 4-10 | 全体 | メモリの作り方を数式で定義せよ（差の計算・挙げる箇所の選び方） / Define how the memory is built. | 差 $\tilde{A}_{d} - A^{*}_{d}$ の 1 時間平均、不足・超過それぞれ上位 `top_k` 個、差が `min_gap` 未満は挙げない | コ（`memory_text`・`hourly_mean`） |
 | 4-11 | 全体 | プロンプトの全文を示せ / Show the full prompt. | system と user の全文（メモリありの例を 1 つ）。論文では付録に置く | コ（`build_messages`）、出（`*.jsonl`） |
