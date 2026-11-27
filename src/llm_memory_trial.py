@@ -20,7 +20,7 @@ rates_first_min_share 以上の活動と割合）をプロンプトに載せる�
 LLM が書くので、人が書いた知識は入らない。割合は後の選び直し（pool_coverage）が決めるので、人物像は候補の型を広げる役だけを持つ。
 persona_menu の hint は、振り返りの試行（reflexion_trial）が人物像の一覧のプロンプトに足す文。空なら --personas の回と同じ文になる。
 
---diary-format outline_first を付けると、15 分刻みの 1 日（segments）の前に、その日の大きな塊（outline：数語の説明と始まりの
+--diary-format outline_first を付けると、15 分刻みの 1 日（segments）の前に、その日の大きな塊（outline：数語の説明と終わりの
 時刻の並び）を同じ応答の中で書かせる（docs/outline_first_setup.md）。骨組みの項目は決めず、ルール（R1〜R4）も見せない。
 採点に使うのは segments だけで、outline は jsonl に残す。既定の segments なら今までと一字一句同じプロンプトと出力の型になる。
 
@@ -176,11 +176,13 @@ SYSTEM_PROMPT = "\n".join([
 # 「起床・仕事の始終・就寝」のような項目を置くと、「仕事は 1 塊」のような R1〜R4 の中身を型で教えることになる
 DIARY_FORMATS = ("segments", "outline_first")
 SEGMENTS_FORMAT_LINE = 'Output format: a JSON object with a list named "segments".'
-# outline_first では、SYSTEM_PROMPT の SEGMENTS_FORMAT_LINE の 1 行をこの 4 行に差し替える（後ろの segments の説明はそのまま）
+# outline_first では、SYSTEM_PROMPT の SEGMENTS_FORMAT_LINE の 1 行をこの 4 行に差し替える（後ろの segments の説明はそのまま）。
+# 骨組みの時刻も segments と同じく「終わりの時刻」にする。設定書の案の「始まりの時刻」では、短い本番の 6 本中 2 本が
+# 04:00 で終われず 3 回やり直した（docs/outline_first_setup.md の「実装で決めた細部」）
 OUTLINE_FORMAT_LINES = [
     'Output format: a JSON object with "outline" first and then "segments".',
-    "- \"outline\": the main parts of this person's day in order, from 04:00 to 04:00 the next morning, 3 to 10 parts.",
-    '  Each part has "part" (a few words) and "start" (HH:MM, the time the part starts).',
+    "- \"outline\": the main parts of this person's day in order, 3 to 10 parts. Each part has \"part\" (a few words)",
+    '  and "end" (HH:MM, the time the part ends). The first part starts at 04:00 and the last part ends at 04:00.',
     '- "segments": the diary in 15-minute detail, following the outline.',
 ]
 # outline_first の出力の型。llama.cpp は項目の順に生成するので、outline が segments より先に書かれる
@@ -195,9 +197,9 @@ DIARY_OUTLINE_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {
                     "part": {"type": "string"},
-                    "start": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):(00|15|30|45)$"},
+                    "end": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):(00|15|30|45)$"},
                 },
-                "required": ["part", "start"],
+                "required": ["part", "end"],
                 "additionalProperties": False,
             },
         },
@@ -349,7 +351,7 @@ class FakeChat:
 
     def chat(self, messages: list[dict[str, str]], seed: int, schema: dict[str, Any] | None = None,
              max_tokens: int | None = None) -> tuple[str, dict[str, Any]]:
-        """日記なら 1 時間ごとに活動を 1 つ引いて JSON にする（型に outline があれば、3 時間ごとの偽の骨組みを先に付ける）。
+        """日記なら 1 時間ごとに活動を 1 つ引いて JSON にする（型に outline があれば、3 時間ずつ 8 部分の偽の骨組みを先に付ける）。
         人物像の一覧・振り返りの notes なら、番号と種だけの偽の文を返す"""
         properties: dict[str, Any] = {} if schema is None else schema["properties"]
         if "notes" in properties:
@@ -367,7 +369,7 @@ class FakeChat:
             row[h * SLOTS_PER_HOUR:(h + 1) * SLOTS_PER_HOUR] = rng.choice(tg.NUM_ACT20, p=p)
         diary: dict[str, Any] = {}
         if "outline" in properties:
-            diary["outline"] = [{"part": f"Fake part {k}", "start": clock(k * 3 * 60)} for k in range(8)]
+            diary["outline"] = [{"part": f"Fake part {k}", "end": clock((k + 1) * 3 * 60)} for k in range(8)]
         diary["segments"] = slots_to_segments(row)
         return json.dumps(diary), {"usage": {}, "timings": {}}
 
