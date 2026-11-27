@@ -53,7 +53,8 @@ description: このリポジトリ（ScheduleAgent、論文 L：LLM エージェ
    .venv/bin/python .claude/skills/qa60-report/scripts/qa_check.py docs/qa60/QA60_YYYYMMDD_<内容>.md --write
    ```
 
-8. **ユーザーへの返答** は、完了率（章ごとの数）、▲ の質問と足りないもの、判断が要る点だけにする。回答の全文は報告書に任せる。
+8. **ナレッジグラフに知らせる。** `knowledge build` を実行し、書いた報告書から決定・知見・判断待ちを抽出するかを 1 行で提案する（抽出は共通スキル knowledge-graph。差分をユーザーが確認してから当てる）。過去の決定や数値の根拠を探すときは、先に `knowledge search` で引く。
+9. **ユーザーへの返答** は、完了率（章ごとの数）、▲ の質問と足りないもの、判断が要る点だけにする。回答の全文は報告書に任せる。
 
 ## 3. 回答の書き方
 

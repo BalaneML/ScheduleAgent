@@ -35,7 +35,17 @@ LLM（オープンウェイト）に活動スケジュールを書かせ、社�
 
 ### 重要な制約
 - **vaultは読み取り専用**として扱う。このリポジトリからは編集・ingestしない。
+  例外は `3_research/`（研究の知見のナレッジグラフ）で、knowledge コマンド（build・apply）だけが書く。
 - 引用の捏造禁止。根拠のない断定をしない。
+
+## 研究の知見のナレッジグラフ（LLM-wiki の 3_research/）
+
+この研究の決定・結果・判断待ち・用語・先行研究との関係は、LLM-wiki の `3_research/ScheduleAgent/` にナレッジグラフとして集めてある（研究をまたぐ論文カードは `3_research/shared/`）。
+
+- **いつ引くか**：決定（なぜこの設定か）、結果の数値、判断待ち、用語の正式名、先行研究との関係を問われたら、答える前にまず引く
+- **引き方**：`/Users/balane/Desktop/MurataLab/LLM-wiki/bin/knowledge search <語>` → `/Users/balane/Desktop/MurataLab/LLM-wiki/bin/knowledge show <ID>`。数値は `/Users/balane/Desktop/MurataLab/LLM-wiki/bin/knowledge results`
+- **育て方**：LLM の抽出は共通スキル knowledge-graph で行い、差分をユーザーが確認してから当てる。報告書を書いたら `/Users/balane/Desktop/MurataLab/LLM-wiki/bin/knowledge build` を実行し、抽出を提案する
+- vault のファイルは Edit・Write で直接変えない（書くのは knowledge コマンドだけ）
 
 ## 目標
 ハイレベル国際学会へ論文を通すことを目指す。
