@@ -26,7 +26,8 @@ npz に書き出す。
                  出どころ（「フォルダ名:条件」）を丸ごと k 個選んで候補にし、同じ選び方を測る。種を変えて回した
                  出力を --llm に並べ、--llm-conditions で条件を 1 つに絞れば、「k 回回して選び直すと、どこまで合うか」
                  になる。無作為に 1 本ずつ抜く本数の曲線と違い、1 回ぶんの候補（同じ人物像の一覧から書いた日）を
-                 まとめて足すので、実際の手順と同じ単位で測れる
+                 まとめて足すので、実際の手順と同じ単位で測れる。--source-prefix を付けると、組を無作為に選ばず、
+                 --llm の前から k 個の 1 通りだけを測る（振り返りの試行のように、回が前の回に依存して入れ替えられないとき）
 
 時刻別だけで選ぶ集団（selected_rate_only）は、--objective によらず sum・day_weight = 0 で選ぶ。候補の型で時刻別が
 どこまで下がるかを見る診断用である。
@@ -40,6 +41,12 @@ npz に書き出す。
     .venv/bin/python src/pool_coverage.py --groups 5 0 \\
         --llm outputs/llm_memory_trial/llm_gemma4-12b_N100_seed4{2,3,4,5,6,7}_persona \\
         --llm-conditions memory_person --sizes --source-counts 1 2 3 4 5 --tag persona_mp_floor
+
+    # 振り返りの 6 回（1 回目は種 42 の人物像の回）。曲線は「1 回目から k 回目まで」の 1 通り
+    R=outputs/llm_memory_trial/llm_gemma4-12b_N100_seed4
+    .venv/bin/python src/pool_coverage.py --groups 5 0 --llm ${R}2_persona ${R}{3,4,5,6,7}_reflexion \\
+        --llm-conditions memory_person --sizes 200 300 400 500 --source-counts 1 2 3 4 5 --source-prefix \\
+        --tag reflexion_floor
 
 入力
 
@@ -74,7 +81,7 @@ flowchart LR
     SW --> O["summary.csv・residual.csv・sources.csv"]
     W --> O
     R --> S["size_curve(R, present, goal, ...)<br/>curve.csv"]
-    C --> SC["source_curve(cand.source, R, present, goal, ...)<br/>source_curve.csv"]
+    C --> SC["source_curve(cand.source, R, present, goal, ..., prefix)<br/>source_curve.csv"]
     R --> SC
 ```
 """
@@ -493,12 +500,12 @@ def source_combos(n_sources: int, k: int, repeats: int, rng: np.random.Generator
 
 def source_curve(source: list[str], R: npt.NDArray[np.float64], present: npt.NDArray[np.float64], goal: Goal,
                  n_pick: int, counts: list[int], repeats: int, swap_passes: int, eg_iters: int,
-                 rng: np.random.Generator) -> list[dict[str, Any]]:
+                 rng: np.random.Generator, prefix: bool = False) -> list[dict[str, Any]]:
     """出どころを丸ごと k 個だけ候補にして選び直したときの誤差を、k ごとに測る
 
     種を変えて回した出力を 1 つずつの出どころにすれば、「k 回回して選び直すと、どこまで合うか」になる。
-    k 個の組は source_combos で決める。全部の出どころを使う k は測らない（main が全候補から選んだ値を足す）。
-    候補が n_pick 本に満たない組も測らない。
+    k 個の組は source_combos で決める（prefix なら、出どころの並びの前から k 個の 1 通りだけ）。
+    全部の出どころを使う k は測らない（main が全候補から選んだ値を足す）。候補が n_pick 本に満たない組も測らない。
 
     Args:
         source: 長さ M。候補ごとの出どころの名前（Candidates.source）
@@ -511,6 +518,8 @@ def source_curve(source: list[str], R: npt.NDArray[np.float64], present: npt.NDA
         swap_passes: 入れ替えの周の上限
         eg_iters: 指数勾配法の更新の回数
         rng: 組を選ぶ乱数と、select_people に渡す乱数
+        prefix: True なら、出どころの並び（初めて現れた順＝--llm の順）の前から k 個の 1 通りだけを測る。
+            回が前の回に依存して組を入れ替えられないとき（reflexion_trial）に使い、比べる手順にも同じく当てる
 
     Returns:
         [{"n_sources", "repeat", "n_candidates", "sources", "method", "rate_mae_pt", "part_mae_pt"}, ...]。
@@ -522,7 +531,8 @@ def source_curve(source: list[str], R: npt.NDArray[np.float64], present: npt.NDA
     for k in counts:
         if k < 1 or k >= len(names):
             continue
-        for r, combo in enumerate(source_combos(len(names), k, repeats, rng)):
+        combos = [tuple(range(k))] if prefix else source_combos(len(names), k, repeats, rng)
+        for r, combo in enumerate(combos):
             used = [names[i] for i in combo]
             sub = np.flatnonzero(np.isin(source_arr, used))
             if len(sub) < n_pick:
@@ -537,17 +547,33 @@ def source_curve(source: list[str], R: npt.NDArray[np.float64], present: npt.NDA
     return rows
 
 
-def residual_cells(X: npt.NDArray[np.integer], target: npt.NDArray[np.float64], top: int) -> list[dict[str, Any]]:
-    """選んだ集団の時刻別行動者率に残った差を 1 時間ごとに平均し、差の大きい順に top 個並べる"""
+def residual_cells(X: npt.NDArray[np.integer], target: npt.NDArray[np.float64], top: int,
+                   X_pool: npt.NDArray[np.integer] | None = None) -> list[dict[str, Any]]:
+    """選んだ集団の時刻別行動者率に残った差を 1 時間ごとに平均し、差の大きい順に top 個並べる
+
+    Args:
+        X: (n, 96) 選んだ集団
+        target: (20, 96) 集計表の時刻別行動者率
+        top: 並べる数
+        X_pool: (M, 96) 選ぶ前の候補全体。渡すと、同じマスの候補全体の割合（pool_pct）も並べる。
+            候補全体でも足りない差は、選び方では埋まらない（候補に無い型）と見分けられる（reflexion_trial）
+
+    Returns:
+        [{"rank", "activity", "hour", "survey_pct", "selected_pct", "gap_pt"}, ...]。X_pool を渡したときは "pool_pct" も
+    """
     survey = trial.hourly_mean(target)
     selected = trial.hourly_mean(sm.slot_rates(X))
+    pool = trial.hourly_mean(sm.slot_rates(X_pool)) if X_pool is not None else None
     gap = selected - survey
     rows: list[dict[str, Any]] = []
     for rank, flat in enumerate(np.argsort(-np.abs(gap), axis=None, kind="stable")[:top]):
         k, h = divmod(int(flat), 24)
-        rows.append({"rank": rank + 1, "activity": trial.ACTIVITY_NAMES[k], "hour": trial.hour_label(h),
-                     "survey_pct": round(float(survey[k, h]) * 100, 1),
-                     "selected_pct": round(float(selected[k, h]) * 100, 1), "gap_pt": round(float(gap[k, h]) * 100, 1)})
+        row: dict[str, Any] = {"rank": rank + 1, "activity": trial.ACTIVITY_NAMES[k], "hour": trial.hour_label(h),
+               "survey_pct": round(float(survey[k, h]) * 100, 1),
+               "selected_pct": round(float(selected[k, h]) * 100, 1), "gap_pt": round(float(gap[k, h]) * 100, 1)}
+        if pool is not None:
+            row["pool_pct"] = round(float(pool[k, h]) * 100, 1)
+        rows.append(row)
     return rows
 
 
@@ -574,6 +600,8 @@ def main() -> None:
                     help="本数ごとに無作為に抜く回数。出どころの数の曲線では、k ごとに測る組の数の上限")
     ap.add_argument("--source-counts", type=int, nargs="*", default=[],
                     help="出どころの数の曲線で使う出どころの数 k（例 1 2 3 4 5）。省くと測らない")
+    ap.add_argument("--source-prefix", action="store_true",
+                    help="出どころの数の曲線で、組を無作為に選ばず、--llm の前から k 個の 1 通りだけを測る")
     ap.add_argument("--swap-passes", type=int, default=3, help="入れ替えの周の上限")
     ap.add_argument("--eg-iters", type=int, default=3000, help="指数勾配法の更新の回数")
     ap.add_argument("--residual-top", type=int, default=15, help="residual.csv に並べる差の数")
@@ -664,7 +692,7 @@ def main() -> None:
             t0 = time.time()
             source_rng = np.random.default_rng([args.seed, d, 2])
             rows_d = source_curve(cand.source, R, present, goal, args.n_pick, args.source_counts, args.repeats,
-                                  args.swap_passes, args.eg_iters, source_rng)
+                                  args.swap_passes, args.eg_iters, source_rng, args.source_prefix)
             n_sources = len(dict.fromkeys(cand.source))
             for method, w in (("selected", w_pick), ("weights", weights["selected"])):
                 rate_mae, day_mae = weighted_error(w, R, present, target, part)

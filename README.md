@@ -38,14 +38,15 @@ flowchart LR
 | `src/llm_memory_trial.py` | 試行の本体。LLM には OpenAI 互換の API（llama.cpp の `llama-server` など）でつなぐ |
 | `src/schedule_metrics.py` | 採点の指標。較正に使う 2 表、評価だけに残す表（起床・就寝）、系列、R1〜R4 の違反、条件に従った割合 |
 | `src/rewrite_trial.py` | 作業 D。llm_memory_trial の出力を出発点に、差に効いている人を LLM に書き直させ、較正の 2 表との差が下がれば採る。`--select shrink` で選ぶ範囲を SA のように広く → 狭くする |
-| `src/pool_coverage.py` | LLM の出力と書き直しの提案（採らなかったものも含む）をすべて候補にし、コードが候補から 100 人を選び直す。目的の既定は、各表の床を超えた分だけを数える `floor`（床より下へは合わせない）。`--llm-conditions` で読む条件を絞り、`--source-counts` で「k 回ぶんの出力だけで選び直すと、どこまで合うか」の曲線を出す。LLM は呼ばない |
+| `src/pool_coverage.py` | LLM の出力と書き直しの提案（採らなかったものも含む）をすべて候補にし、コードが候補から 100 人を選び直す。目的の既定は、各表の床を超えた分だけを数える `floor`（床より下へは合わせない）。`--llm-conditions` で読む条件を絞り、`--source-counts` で「k 回ぶんの出力だけで選び直すと、どこまで合うか」の曲線を出す（`--source-prefix` なら前から k 回の 1 通りだけ）。LLM は呼ばない |
+| `src/reflexion_trial.py` | 改善案 A2（振り返り）。人物像つき memory_person を回ごとに書き、2 回目からは書く前に、前の回までの候補から選び直して残った差を LLM に振り返らせ、notes を人物像の一覧のプロンプトに足す。設定は `docs/reflexion_setup.md` |
 | `src/mip_select.py` | 改善案 A5。`pool_coverage.py` と同じ候補・同じ目的の選び直しを、混合整数計画として HiGHS（`highspy`）で厳密に解く。今の手順（貪欲法 → 入れ替え）と厳密解・下界の差と、「k 回ぶんの出力だけで床に届くか」を測る。LLM は呼ばない |
 | `src/score_pools.py` | LLM・SA・DGM（2 段階学習）の生成物を同じ指標で採点し、1 つの CSV に書く |
 | `src/stula_targets.py` | 集計表 2 つを 28 群 × 20 活動の配列で読む。DomainTransfer_trial の `sa_targets.py` からの写し |
 | `src/stula_derived_times.py` | 公表の規則で起床・就寝時刻を決め、平均時刻編の公表値を読む。DomainTransfer_trial の `src/eval` などからの写し |
 | `src/schedule_rules.py` | SA のルール R1〜R4 の違反を数える（評価だけに使う）。DomainTransfer_trial の `sa_core.py` からの写し |
 | `src/compare_models.py` | 2 つの LLM の生成物（none・memory_person）を比べる。none の偏りのモデル間の相関、本数と条件の内訳をそろえて混ぜた候補での選び直し、1 本あたりの所要時間とやり直しの回数 |
-| `src/test_llm_memory_trial.py` | 単体テスト 18 項目（a〜r）。g と j は写し元と同じ値が返るかを確かめる |
+| `src/test_llm_memory_trial.py` | 単体テスト 19 項目（a〜s）。g と j は写し元と同じ値が返るかを確かめる |
 
 ## 準備
 
@@ -96,6 +97,11 @@ R=outputs/rewrite_trial/rewrite_gemma4-12b_from_llm_gemma4-12b_N100_seed42_v2_me
 P=outputs/llm_memory_trial/llm_gemma4-12b_N100_seed4
 .venv/bin/python src/pool_coverage.py --groups 5 0 --llm ${P}{2,3,4,5,6,7}_persona \
     --llm-conditions memory_person --sizes 200 300 400 500 --source-counts 1 2 3 4 5 --tag persona_only_floor
+
+# 振り返り（改善案 A2）。1 回目は種 42 の人物像の回を読み、2〜6 回目を種 43〜47 で書く。止まったら --resume を足して回し直す
+.venv/bin/python src/reflexion_trial.py --model-tag gemma4-12b --groups 5 0 --N 100 --personas 20 \
+    --first-round outputs/llm_memory_trial/llm_gemma4-12b_N100_seed42_persona \
+    --seeds 43 44 45 46 47 --extra-json '{"top_k": 64}'
 
 # 採点（LLM の出力フォルダと SA の pool を並べる）
 .venv/bin/python src/score_pools.py --llm outputs/llm_memory_trial/llm_gemma4-12b_N100_seed42 \

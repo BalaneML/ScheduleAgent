@@ -18,6 +18,11 @@ rates_first_min_share 以上の活動と割合）をプロンプトに載せる�
 --personas N を付けると、群ごとに 1 回だけ LLM に「平日の過ごし方が互いに違う N 人の人物像」を書かせ（persona_menu）、
 1 人ずつ日記のプロンプトに 1 つ添える。割り当ては人物像を 1 周ずつ並べ替えてつなぐ（persona_order）。人物像の一覧も
 LLM が書くので、人が書いた知識は入らない。割合は後の選び直し（pool_coverage）が決めるので、人物像は候補の型を広げる役だけを持つ。
+persona_menu の hint は、振り返りの試行（reflexion_trial）が人物像の一覧のプロンプトに足す文。空なら --personas の回と同じ文になる。
+
+--diary-format outline_first を付けると、15 分刻みの 1 日（segments）の前に、その日の大きな塊（outline：数語の説明と始まりの
+時刻の並び）を同じ応答の中で書かせる（docs/outline_first_setup.md）。骨組みの項目は決めず、ルール（R1〜R4）も見せない。
+採点に使うのは segments だけで、outline は jsonl に残す。既定の segments なら今までと一字一句同じプロンプトと出力の型になる。
 
 「この人の条件」の引き方（person_conditions）: 活動 k ごとに、残りの人数で調査の値に届くのに要る実施率
 q_k = (t_k·N − H_k)/(N − n) を出し、条件を付けなかった人での実施率 b_k と比べる。q_k < b_k なら確率
@@ -36,7 +41,8 @@ q_k = (t_k·N − H_k)/(N − n) を出し、条件を付けなかった人で�
 
     group{d:02d}_{condition}.npz     X (N, 96) int8。20 分類・04:00 起点（DomainTransfer_trial の SA の best_X と同じ並び）
     group{d:02d}_{condition}.jsonl   1 人 1 行。メモリ・応答・所要時間・この人の条件（conditions）・時刻別行動者率初回から見せをしたか・
-                                     添えた人物像（persona、persona_index。添えないときは空文字と −1）
+                                     添えた人物像（persona、persona_index。添えないときは空文字と −1）・
+                                     1 日の書き方（diary_format）と骨組み（outline。segments のときは null）
     group{d:02d}_rates_first.txt     --show-rates-first のとき、LLM に見せた時刻別行動者率初回から見せの文そのもの
     group{d:02d}_personas.json       --personas のとき、LLM が書いた人物像の一覧と、そのときの応答そのもの
     summary.csv                      群 × 条件ごとの指標（較正に使う 2 表、系列、条件に従った割合）
@@ -52,15 +58,15 @@ flowchart LR
     T --> MD
     PART --> PC["person_conditions(X_done, target, part, n_people, told, u, person_lines, min_gap)<br/>conds"]
     PC --> PT["person_text(conds)<br/>条件 memory_person"]
-    M1 --> P["build_messages(d, memory, rates_first, persona)"]
+    M1 --> P["build_messages(d, memory, rates_first, persona, diary_format)<br/>system = diary_system_prompt(diary_format)"]
     MD --> P
     PT --> P
     PR["rates_first_text(target, rates_first_min_share)<br/>rates_first（--show-rates-first、1 人目から毎回）"] --> P
     T --> PR
-    PM["persona_menu(client, d, n_personas, seed, max_tries)<br/>personas（--personas、群ごとに 1 回）"] --> PO["persona_order(n_people, len(personas), seed, d)<br/>i 人目の persona"]
+    PM["persona_menu(client, d, n_personas, seed, max_tries, hint)<br/>personas（--personas、群ごとに 1 回）"] --> PO["persona_order(n_people, len(personas), seed, d)<br/>i 人目の persona"]
     PO --> P
-    P --> L["client.chat(messages, seed)<br/>content"]
-    L --> S["segments_to_slots(segments)<br/>row (96,)"]
+    P --> L["client.chat(messages, seed, schema=diary_schema(diary_format))<br/>content"]
+    L --> S["segments_to_slots(segments)<br/>row (96,)。outline は jsonl に残すだけ"]
     S --> X["X_done に row を足す（確定）"]
     X --> M1
     X --> MD
@@ -165,6 +171,69 @@ SYSTEM_PROMPT = "\n".join([
     "- The last segment must end at 04:00.",
 ])
 
+# 1 日の書き方（--diary-format）。segments は今までの形。outline_first は、15 分刻みの 1 日（segments）の前に、
+# その日の大きな塊（outline）を LLM 自身に書かせる（docs/outline_first_setup.md）。骨組みの項目は決めない：
+# 「起床・仕事の始終・就寝」のような項目を置くと、「仕事は 1 塊」のような R1〜R4 の中身を型で教えることになる
+DIARY_FORMATS = ("segments", "outline_first")
+SEGMENTS_FORMAT_LINE = 'Output format: a JSON object with a list named "segments".'
+# outline_first では、SYSTEM_PROMPT の SEGMENTS_FORMAT_LINE の 1 行をこの 4 行に差し替える（後ろの segments の説明はそのまま）
+OUTLINE_FORMAT_LINES = [
+    'Output format: a JSON object with "outline" first and then "segments".',
+    "- \"outline\": the main parts of this person's day in order, from 04:00 to 04:00 the next morning, 3 to 10 parts.",
+    '  Each part has "part" (a few words) and "start" (HH:MM, the time the part starts).',
+    '- "segments": the diary in 15-minute detail, following the outline.',
+]
+# outline_first の出力の型。llama.cpp は項目の順に生成するので、outline が segments より先に書かれる
+DIARY_OUTLINE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "outline": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 10,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "part": {"type": "string"},
+                    "start": {"type": "string", "pattern": "^([01][0-9]|2[0-3]):(00|15|30|45)$"},
+                },
+                "required": ["part", "start"],
+                "additionalProperties": False,
+            },
+        },
+        "segments": DIARY_SCHEMA["properties"]["segments"],
+    },
+    "required": ["outline", "segments"],
+    "additionalProperties": False,
+}
+
+
+def diary_system_prompt(diary_format: str) -> str:
+    """1 日を書かせるときの system プロンプト
+
+    Args:
+        diary_format: DIARY_FORMATS のどれか
+
+    Returns:
+        segments なら SYSTEM_PROMPT そのもの。outline_first なら、出力の形式の 1 行を OUTLINE_FORMAT_LINES に差し替えた文
+    """
+    if diary_format == "segments":
+        return SYSTEM_PROMPT
+    if diary_format != "outline_first":
+        raise ValueError(f"diary_format は {DIARY_FORMATS} のどれか（{diary_format}）")
+    lines = SYSTEM_PROMPT.split("\n")
+    k = lines.index(SEGMENTS_FORMAT_LINE)
+    return "\n".join(lines[:k] + OUTLINE_FORMAT_LINES + lines[k + 1:])
+
+
+def diary_schema(diary_format: str) -> dict[str, Any] | None:
+    """1 日を書かせるときの出力の型。segments なら None（Chat.chat が DIARY_SCHEMA を使う。今までと同じリクエスト）"""
+    if diary_format == "segments":
+        return None
+    if diary_format != "outline_first":
+        raise ValueError(f"diary_format は {DIARY_FORMATS} のどれか（{diary_format}）")
+    return DIARY_OUTLINE_SCHEMA
+
 AGE_TEXT = ["aged 15-24", "aged 25-34", "aged 35-44", "aged 45-54", "aged 55-64", "aged 65-74", "aged 75 or older"]
 SEX_TEXT = ["man", "woman"]
 # 調査票 A の問 11「Do you usually work?」の区分に合わせた説明
@@ -250,7 +319,8 @@ class ServerChat:
         Returns:
             (応答の本文, {"usage": ..., "timings": ...})
         """
-        name = "diary" if schema is None else "personas"
+        # 型の名前は記録用（llama-server は使わない）。人物像の一覧は "personas"、振り返りは "notes"
+        name = "diary" if schema is None else next(iter(schema["properties"]))
         body: dict[str, Any] = {
             "model": self.model, "messages": messages, "seed": seed,
             "temperature": self.temperature, "top_p": self.top_p,
@@ -279,9 +349,15 @@ class FakeChat:
 
     def chat(self, messages: list[dict[str, str]], seed: int, schema: dict[str, Any] | None = None,
              max_tokens: int | None = None) -> tuple[str, dict[str, Any]]:
-        """日記なら 1 時間ごとに活動を 1 つ引いて JSON にする。人物像の一覧なら、番号だけの偽の説明を返す"""
-        if schema is not None:
-            n = int(schema["properties"]["personas"]["minItems"])
+        """日記なら 1 時間ごとに活動を 1 つ引いて JSON にする（型に outline があれば、3 時間ごとの偽の骨組みを先に付ける）。
+        人物像の一覧・振り返りの notes なら、番号と種だけの偽の文を返す"""
+        properties: dict[str, Any] = {} if schema is None else schema["properties"]
+        if "notes" in properties:
+            n = int(properties["notes"]["maxItems"])
+            return json.dumps({"notes": [f"Fake note {k} (seed {seed})." for k in range(n)]}), \
+                {"usage": {}, "timings": {}}
+        if "personas" in properties:
+            n = int(properties["personas"]["minItems"])
             return json.dumps({"personas": [{"description": f"Fake person {k} (seed {seed})."} for k in range(n)]}), \
                 {"usage": {}, "timings": {}}
         rng = np.random.default_rng(seed)
@@ -289,7 +365,11 @@ class FakeChat:
         for h in range(24):
             p = self.hourly[:, h] / self.hourly[:, h].sum()
             row[h * SLOTS_PER_HOUR:(h + 1) * SLOTS_PER_HOUR] = rng.choice(tg.NUM_ACT20, p=p)
-        return json.dumps({"segments": slots_to_segments(row)}), {"usage": {}, "timings": {}}
+        diary: dict[str, Any] = {}
+        if "outline" in properties:
+            diary["outline"] = [{"part": f"Fake part {k}", "start": clock(k * 3 * 60)} for k in range(8)]
+        diary["segments"] = slots_to_segments(row)
+        return json.dumps(diary), {"usage": {}, "timings": {}}
 
 
 class SwapPair(NamedTuple):
@@ -603,18 +683,29 @@ def group_text(d: int) -> str:
     return f"a {SEX_TEXT[g]} {AGE_TEXT[a]} living in Japan {EMPLOY_TEXT[e]}"
 
 
-def persona_menu_messages(d: int, n_personas: int) -> list[dict[str, str]]:
-    """群 d の人物像の一覧を書かせるプロンプト。平日の過ごし方が互いに違う人を、よくある人も少ない人も含めて挙げさせる"""
+def persona_menu_messages(d: int, n_personas: int, hint: str = "") -> list[dict[str, str]]:
+    """群 d の人物像の一覧を書かせるプロンプト。平日の過ごし方が互いに違う人を、よくある人も少ない人も含めて挙げさせる
+
+    Args:
+        d: 群の番号
+        n_personas: 書かせる人数
+        hint: 出力の形式の行の前に足す文（reflexion_trial.persona_hint）。空なら足さず、--personas の回と同じ文になる
+
+    Returns:
+        system と user のメッセージ
+    """
     user = [f"List {n_personas} different kinds of people who are {group_text(d)}.",
             "Choose them so that their usual weekdays differ from each other, for example in working or school hours,",
             "commuting, housework, and evening activities. Include both common and less common kinds of people in this group.",
-            "For each, write one or two sentences about who the person is and what a usual weekday looks like.",
-            "",
-            'Output format: a JSON object with a list named "personas". Each item has "description".']
+            "For each, write one or two sentences about who the person is and what a usual weekday looks like."]
+    if hint:
+        user += ["", hint]
+    user += ["", 'Output format: a JSON object with a list named "personas". Each item has "description".']
     return [{"role": "system", "content": PERSONA_SYSTEM_PROMPT}, {"role": "user", "content": "\n".join(user)}]
 
 
-def persona_menu(client: Chat, d: int, n_personas: int, seed: int, max_tries: int) -> tuple[list[str], str]:
+def persona_menu(client: Chat, d: int, n_personas: int, seed: int, max_tries: int,
+                 hint: str = "") -> tuple[list[str], str]:
     """群 d の人物像を LLM に n_personas 人ぶん書かせる（群ごとに 1 回）
 
     Args:
@@ -623,11 +714,12 @@ def persona_menu(client: Chat, d: int, n_personas: int, seed: int, max_tries: in
         n_personas: 書かせる人数
         seed: 種。try 回目は seed · 100000 + 99990 + try を使う（日記の種と重ならない）
         max_tries: 形式が正しくないときにやり直す回数の上限
+        hint: プロンプトに足す文（persona_menu_messages）。空なら --personas の回と同じプロンプト
 
     Returns:
         (人物像の説明の並び, 採用した応答の本文)
     """
-    messages = persona_menu_messages(d, n_personas)
+    messages = persona_menu_messages(d, n_personas, hint)
     problem = ""
     for tries in range(max_tries):
         content, _ = client.chat(messages, seed * 100000 + 99990 + tries, schema=persona_schema(n_personas),
@@ -654,7 +746,8 @@ def persona_order(n_people: int, n_personas: int, seed: int, d: int) -> npt.NDAr
     return np.concatenate([rng.permutation(n_personas) for _ in range(rounds)])[:n_people].astype(np.intp)
 
 
-def build_messages(d: int, memory: str, rates_first: str = "", persona: str = "") -> list[dict[str, str]]:
+def build_messages(d: int, memory: str, rates_first: str = "", persona: str = "",
+                   diary_format: str = "segments") -> list[dict[str, str]]:
     """1 人ぶんのプロンプトを作る。並びは 依頼 → 人物 → 人物像 → 時刻別行動者率初回から見せ → メモリ
 
     Args:
@@ -662,6 +755,7 @@ def build_messages(d: int, memory: str, rates_first: str = "", persona: str = ""
         memory: メモリの文章。メモリなしのときは空文字
         rates_first: rates_first_text の文章。見せないときは空文字
         persona: この人の人物像（persona_menu の 1 つ）。添えないときは空文字
+        diary_format: DIARY_FORMATS のどれか。system プロンプトだけが変わる（diary_system_prompt）
 
     Returns:
         system と user のメッセージ
@@ -675,14 +769,14 @@ def build_messages(d: int, memory: str, rates_first: str = "", persona: str = ""
         user += ["", rates_first]
     if memory:
         user += ["", memory]
-    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": "\n".join(user)}]
+    return [{"role": "system", "content": diary_system_prompt(diary_format)}, {"role": "user", "content": "\n".join(user)}]
 
 
 def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np.float64],
                    part: npt.NDArray[np.float64], client: Chat, seed: int, top_k: int, min_gap: float, warmup: int,
                    max_tries: int, log_path: Path,
-                   person_lines: int = 5, rates_first: str = "",
-                   personas: list[str] | None = None) -> tuple[npt.NDArray[np.int8], list[list[dict[str, Any]]]]:
+                   person_lines: int = 5, rates_first: str = "", personas: list[str] | None = None,
+                   diary_format: str = "segments") -> tuple[npt.NDArray[np.int8], list[list[dict[str, Any]]]]:
     """1 群ぶんを 1 人ずつ生成する。書いた活動スケジュールは確定で、後から直さない
 
     Args:
@@ -701,6 +795,8 @@ def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np
         person_lines: memory_person の日次の条件の数の上限
         rates_first: rates_first_text の文章。空でなければ、warmup の間も含めて 1 人目から毎回見せる
         personas: 人物像の一覧（persona_menu）。None でなければ、persona_order の順に 1 人に 1 つ添える
+        diary_format: DIARY_FORMATS のどれか。outline_first なら骨組み（outline）を先に書かせ、jsonl の outline に残す。
+            採点に使うのはどちらも segments だけ
 
     Returns:
         X (N, 96) int8 と、人ごとに付けた条件の並び（memory_person 以外は空の並び）
@@ -729,16 +825,19 @@ def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np
             conditions.append(conds)
             persona_index = int(order[i]) if order is not None else -1
             persona = personas[persona_index] if personas and order is not None else ""
-            messages = build_messages(d, memory, rates_first, persona)
+            messages = build_messages(d, memory, rates_first, persona, diary_format)
+            schema = diary_schema(diary_format)
             row, problem, content, meta, tries = None, "", "", {}, 0
+            outline: Any = None
             t0 = time.time()
             while row is None:
-                content, meta = client.chat(messages, seed * 100000 + i * 10 + tries)
+                content, meta = client.chat(messages, seed * 100000 + i * 10 + tries, schema=schema)
                 tries += 1
                 try:
-                    segments = json.loads(content).get("segments")
+                    reply = json.loads(content)
+                    segments, outline = reply.get("segments"), reply.get("outline")
                 except (json.JSONDecodeError, AttributeError):
-                    segments = None
+                    segments, outline = None, None
                 row, problem = segments_to_slots(segments, repair=tries >= max_tries)
                 if row is None and tries >= max_tries:
                     raise RuntimeError(f"群 {d} の {i} 人目: {max_tries} 回やり直しても形式が直らない（{problem}）")
@@ -747,12 +846,51 @@ def generate_group(d: int, condition: str, n_people: int, target: npt.NDArray[np
             log.write(json.dumps({"group": d, "condition": condition, "i": i, "tries": tries, "repaired": bool(problem),
                                   "problem": problem, "seconds": round(sec, 2),
                                   "rates_first_shown": bool(rates_first), "persona_index": persona_index,
-                                  "persona": persona, "memory": memory,
-                                  "conditions": conds, "content": content, **meta}, ensure_ascii=False) + "\n")
+                                  "persona": persona, "memory": memory, "diary_format": diary_format,
+                                  "outline": outline, "conditions": conds, "content": content, **meta},
+                                 ensure_ascii=False) + "\n")
             log.flush()
             print(f"[llm] 群 {d:02d} {condition:<13} {i + 1:>4}/{n_people}  {sec:6.1f} 秒  try {tries}"
                   f"{'  直した: ' + problem if problem else ''}", flush=True)
     return X, conditions
+
+
+def group_tables(stem: str, d: int, condition: str, X: npt.NDArray[np.int8], conditions: list[list[dict[str, Any]]],
+                 target: npt.NDArray[np.float64], part: npt.NDArray[np.float64], show_rates_first: bool,
+                 n_personas: int, minutes: float) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """1 群 × 1 条件ぶんの、summary.csv の 1 行・curve.csv の行・participation.csv の行を作る
+
+    Args:
+        stem: 出力フォルダの名前
+        d: 群の番号
+        condition: CONDITIONS のどれか
+        X: (N, 96) 生成した活動スケジュール
+        conditions: 人ごとに付けた条件（generate_group の戻り値。memory_person 以外は空の並び）
+        target: (20, 96) 集計表の時刻別行動者率
+        part: (20,) 日次行動者率の公表値
+        show_rates_first: 時刻別行動者率初回から見せをしたか
+        n_personas: 人物像の数（--personas。添えないときは 0）
+        minutes: 生成にかかった時間（分）
+
+    Returns:
+        (summary の 1 行, curve の行の並び, participation の行の並び)
+    """
+    key = {"stem": stem, "group": d, "condition": condition, "show_rates_first": show_rates_first,
+           "personas": n_personas}
+    follow = follow_rates(X, conditions) if condition == "memory_person" else {}
+    summary = {**key, "n_people": len(X), **evaluate(X, target, part), **follow, "minutes": minutes}
+    curve = [{**key, **row} for row in error_curve(X, target, step=10)]
+    parts = [{**key, "activity": ACTIVITY_NAMES[k], "published": float(part[k]),
+              "generated": float((X == k).any(axis=1).mean())} for k in range(tg.NUM_ACT20)]
+    return summary, curve, parts
+
+
+def write_tables(out_dir: Path, summary: list[dict[str, Any]], curves: list[dict[str, Any]],
+                 parts: list[dict[str, Any]]) -> None:
+    """summary.csv・curve.csv・participation.csv を書く。群と条件が 1 つ終わるごとに、それまでの全行で書き直す"""
+    pd.DataFrame(summary).to_csv(out_dir / "summary.csv", index=False)
+    pd.DataFrame(curves).to_csv(out_dir / "curve.csv", index=False)
+    pd.DataFrame(parts).to_csv(out_dir / "participation.csv", index=False)
 
 
 def main() -> None:
@@ -773,6 +911,8 @@ def main() -> None:
                     help="時刻別行動者率初回から見せに挙げる活動の割合の下限（1 時間平均）")
     ap.add_argument("--personas", type=int, default=0,
                     help="群ごとに LLM に書かせる人物像の数。1 人に 1 つ添える（0 なら添えない）")
+    ap.add_argument("--diary-format", choices=DIARY_FORMATS, default="segments",
+                    help="1 日の書き方。outline_first は 15 分刻みの 1 日の前に、その日の骨組みを書かせる")
     ap.add_argument("--base-url", default="http://127.0.0.1:8080", help="OpenAI 互換のサーバーの URL")
     ap.add_argument("--model-tag", default="dry", help="保存名に入れるモデルの呼び名（例 gemma4-12b）")
     ap.add_argument("--temperature", type=float, default=1.0)
@@ -788,7 +928,7 @@ def main() -> None:
     if out_dir.exists() and any(out_dir.iterdir()):
         raise SystemExit(f"{out_dir} に既に出力がある（取り違え防止）。--tag を変えるか、フォルダを消してから回す")
     out_dir.mkdir(parents=True, exist_ok=True)
-    prompts = {"system_prompt": SYSTEM_PROMPT}
+    prompts = {"system_prompt": diary_system_prompt(args.diary_format)}
     if args.personas:
         prompts["persona_system_prompt"] = PERSONA_SYSTEM_PROMPT
     (out_dir / "args.json").write_text(json.dumps({**vars(args), **prompts}, indent=2, ensure_ascii=False),
@@ -818,20 +958,15 @@ def main() -> None:
             X, conditions = generate_group(d, condition, args.N, target, part20[d], client, args.seed, args.top_k,
                                            args.min_gap, args.warmup, args.max_tries,
                                            out_dir / f"group{d:02d}_{condition}.jsonl", args.person_lines, rates_first,
-                                           personas)
+                                           personas, args.diary_format)
             np.savez_compressed(out_dir / f"group{d:02d}_{condition}.npz", X=X)
-            key = {"stem": stem, "group": d, "condition": condition, "show_rates_first": bool(rates_first),
-                   "personas": args.personas}
-            follow = follow_rates(X, conditions) if condition == "memory_person" else {}
-            summary.append({**key, "n_people": args.N, **evaluate(X, target, part20[d]), **follow,
-                            "minutes": (time.time() - t0) / 60})
-            curves += [{**key, **row} for row in error_curve(X, target, step=10)]
-            parts += [{**key, "activity": ACTIVITY_NAMES[k], "published": float(part20[d, k]),
-                       "generated": float((X == k).any(axis=1).mean())} for k in range(tg.NUM_ACT20)]
+            row, curve_rows, part_rows = group_tables(stem, d, condition, X, conditions, target, part20[d],
+                                                      bool(rates_first), args.personas, (time.time() - t0) / 60)
+            summary.append(row)
+            curves += curve_rows
+            parts += part_rows
             # 群と条件が 1 つ終わるごとに書く。途中で止まっても、終わった分の指標が残る
-            pd.DataFrame(summary).to_csv(out_dir / "summary.csv", index=False)
-            pd.DataFrame(curves).to_csv(out_dir / "curve.csv", index=False)
-            pd.DataFrame(parts).to_csv(out_dir / "participation.csv", index=False)
+            write_tables(out_dir, summary, curves, parts)
     print(pd.DataFrame(summary).drop(columns=["stem"]).round(3).to_string(index=False), flush=True)
     print(f"[llm] 書いた: {out_dir}", flush=True)
 

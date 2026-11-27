@@ -22,9 +22,14 @@ llm_memory_trial.py・schedule_metrics.py・score_pools.py と写し 3 つの単
     p. 人物像（--personas）: 一覧を指定の人数ぶん読み、どの人物像もほぼ同じ回数だけ、条件によらず同じ順で 1 人に 1 つ
        添え、プロンプトと jsonl に載る。人物像を添えないときのプロンプトは変わらない
     q. 選び直しの絞り込みと出どころの数の曲線（pool_coverage）: --llm-conditions で指定の条件だけを読み、k 個の出どころの
-       組は重複せず、組が少なければすべて測る。出どころ 1 個（100 本から 100 人）なら、その出どころの誤差そのものになる
+       組は重複せず、組が少なければすべて測る。出どころ 1 個（100 本から 100 人）なら、その出どころの誤差そのものになる。
+       prefix（--source-prefix）なら、前から k 個の 1 通りだけを測る
     r. MIP の選び直し（mip_select）: 行列に選んだ 100 人の値を入れると制約をすべて満たし、目的の係数との積が objective_value と
        一致する。highspy があれば、MIP が目標を作った 100 人を見つけ（目的 0）、今の手順より悪くならず、LP の重みは MIP 以下
+    s. 振り返り（reflexion_trial）: 空回しで 3 回書く。1 回目の人物像のプロンプトは種 42 の回と一字一句同じで、2 回目からは
+       前の回までの notes がすべて載る。振り返りのプロンプトに R1〜R4・起床・就寝・系列の語が入らない。直前の回の本数の和が N で、
+       2 回目の前は全員が選ばれる。出力は pool_coverage がそのまま読み、選んだ行は出どころの npz の行と一致する。
+       --first-round の設定が違えば止まる。--resume では終わった回を読むだけにし、4 回目に 1〜3 回目の後の notes が載る
 
 g と j は DomainTransfer_trial が無い端末では飛ばす。r の後半は highspy が無い端末では飛ばす。場所は環境変数 DOMAIN_TRANSFER_ROOT で指定できる。
 
@@ -33,6 +38,7 @@ g と j は DomainTransfer_trial が無い端末では飛ばす。r の後半は
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import types
@@ -40,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -47,6 +54,7 @@ import compare_models as cm  # noqa: E402
 import llm_memory_trial as trial  # noqa: E402
 import mip_select as ms  # noqa: E402
 import pool_coverage as pc  # noqa: E402
+import reflexion_trial as rt  # noqa: E402
 import rewrite_trial as rw  # noqa: E402
 import schedule_metrics as sm  # noqa: E402
 import schedule_rules as sr  # noqa: E402
@@ -625,6 +633,12 @@ def test_source_curve() -> None:
         X_run = runs[r["sources"].split(":")[0]]
         assert np.isclose(r["rate_mae_pt"], rw.fit_error(X_run, target, part)[0], atol=1e-4), \
             "100 本から 100 人なら、その回の誤差そのもの"
+    # prefix：前から k 個の 1 通りだけ（回が前の回に依存して組を入れ替えられないとき）
+    rows_p = pc.source_curve(cand.source, R, present, goal, 100, [1, 2, 3], 5, swap_passes=2, eg_iters=50, rng=rng,
+                             prefix=True)
+    selected_p = [r for r in rows_p if r["method"] == "selected"]
+    assert [r["sources"] for r in selected_p] == ["run_11:memory_person", "run_11:memory_person|run_12:memory_person"]
+    assert np.isclose(selected_p[0]["rate_mae_pt"], rw.fit_error(runs["run_11"], target, part)[0], atol=1e-4)
     print(f"q. 出どころの数の曲線: OK（1 回 {np.mean([r['rate_mae_pt'] for r in selected[:3]]):.3f} pt → "
           f"2 回 {np.mean([r['rate_mae_pt'] for r in selected[3:]]):.3f} pt）")
 
@@ -665,6 +679,213 @@ def test_mip_select() -> None:
           f"{sol.status}・{sol.seconds:.1f} 秒）")
 
 
+# 種 42 の人物像の回（llm_gemma4-12b_N100_seed42_persona）の group05_personas.json に残っている、人物像の一覧のプロンプト
+PERSONA_MENU_SEED42_GROUP05 = "\n".join([
+    "List 20 different kinds of people who are a man aged 35-44 living in Japan who usually works (work for pay or "
+    "profit, including part-time work and helping in a family business).",
+    "Choose them so that their usual weekdays differ from each other, for example in working or school hours,",
+    "commuting, housework, and evening activities. Include both common and less common kinds of people in this group.",
+    "For each, write one or two sentences about who the person is and what a usual weekday looks like.",
+    "",
+    'Output format: a JSON object with a list named "personas". Each item has "description".',
+])
+# 振り返りに見せてはいけない語：R1〜R4（ルール）、起床・就寝（評価だけに使う）、切替（系列の指標）
+FORBIDDEN_IN_REFLECTION = re.compile(r"\bR[1-4]\b|rule|violation|wake|bedtime|go to bed|switch", re.IGNORECASE)
+
+
+def test_reflexion() -> None:
+    """s. 振り返りの回：1 回目のプロンプトは今と同じ、2 回目から前の回までの notes が載る、見せない語、--resume"""
+    d, n_people, n_personas = 5, 8, 4
+    assert trial.persona_menu_messages(d, 20)[1]["content"] == PERSONA_MENU_SEED42_GROUP05, "hint が空なら種 42 の回と同じ文"
+    parser = rt.build_parser()
+    common = ["--dry-run", "--groups", str(d), "--N", str(n_people), "--personas", str(n_personas), "--tag", "t"]
+    with tempfile.TemporaryDirectory() as tmp:
+        out_root = Path(tmp)
+        dirs = rt.run(parser.parse_args(common + ["--seeds", "1", "2", "3"]), out_root)
+        assert [p.name for p in dirs] == [f"llm_dry_N{n_people}_seed{s}_t" for s in (1, 2, 3)]
+        menus = [json.loads((p / "group05_personas.json").read_text(encoding="utf-8")) for p in dirs]
+        assert menus[0]["messages"] == trial.persona_menu_messages(d, n_personas) and menus[0]["hint"] == ""
+        assert not (dirs[0] / "group05_reflection.json").exists(), "1 回目は振り返らない"
+        refl = [json.loads((p / "group05_reflection.json").read_text(encoding="utf-8")) for p in dirs[1:]]
+        assert [r["after_round"] for r in refl] == [1, 2] and refl[0]["notes"] != refl[1]["notes"]
+        # 2 回目からは、前の回までの notes がすべて、出力の形式の行より前に載る
+        for r, menu in enumerate(menus[1:], start=2):
+            prompt = menu["messages"][1]["content"]
+            for earlier in refl[:r - 1]:
+                assert all(f"- After round {earlier['after_round']}: {note}" in prompt for note in earlier["notes"])
+            assert prompt.endswith(PERSONA_MENU_SEED42_GROUP05.splitlines()[-1]) and menu["hint"] in prompt
+        # 振り返りの入力：較正に使う 2 表の差と人物像だけ。直前の回の本数の和は N
+        for record in refl:
+            assert record["messages"][0]["content"] == trial.PERSONA_SYSTEM_PROMPT
+            assert not FORBIDDEN_IN_REFLECTION.search(record["messages"][1]["content"]), "R1〜R4・起床・就寝・系列を見せない"
+            assert len(record["input"]["residual"]) == 15 and all("pool_pct" in c for c in record["input"]["residual"])
+            assert len(record["input"]["participation"]) == 5
+            assert sum(u["n_diaries"] for u in record["input"]["usage"]) == n_people
+        assert refl[0]["input"]["n_written"] == n_people and refl[1]["input"]["n_written"] == 2 * n_people
+        assert all(u["n_selected"] == u["n_diaries"] for u in refl[0]["input"]["usage"]), "候補 N 本から N 人なら全員"
+        # 出力は pool_coverage がそのまま読み、選んだ行は出どころの回の npz の行と一致する
+        cand = pc.collect_candidates(dirs, [], d, ["memory_person"])
+        assert len(cand.X) == 3 * n_people
+        selection = pd.read_csv(dirs[2] / "selection_before.csv")
+        assert len(selection) == n_people
+        assert bool(selection["source"].isin([rt.source_name(p) for p in dirs[:2]]).all())
+        for row in selection.to_dict("records"):
+            log = out_root / str(row["source"]).split(":")[0] / "group05_memory_person.jsonl"
+            written = json.loads(log.read_text(encoding="utf-8").splitlines()[int(row["row"])])
+            assert written["persona_index"] == row["persona_index"] and written["persona"] == row["persona"]
+        pool = rt.load_pool(dirs[:2], d)
+        for k in range(len(pool.X)):
+            X_run = np.load(out_root / pool.source[k].split(":")[0] / "group05_memory_person.npz")["X"]
+            assert np.array_equal(pool.X[k], X_run[pool.row[k]]), "Pool の行は出どころの npz の行"
+        # --first-round：設定が違えば止まる。同じなら、その回を 1 回目として 2 回目から書く（引数は後に書いたものが効く）
+        args_bad = parser.parse_args(common + ["--N", "6", "--tag", "u", "--seeds", "9", "--first-round", str(dirs[0])])
+        try:
+            rt.run(args_bad, out_root)
+            raise AssertionError("1 回目と N が違うのに止まらなかった")
+        except SystemExit as e:
+            assert "設定が違う" in str(e)
+        dirs_f = rt.run(parser.parse_args(common + ["--tag", "f", "--seeds", "9", "--first-round", str(dirs[0])]), out_root)
+        record_f = json.loads((dirs_f[1] / "group05_reflection.json").read_text(encoding="utf-8"))
+        assert record_f["previous_rounds"] == [dirs[0].name] and record_f["after_round"] == 1
+        # --resume：終わった 3 回は読むだけ。4 回目のプロンプトに 1〜3 回目の後の notes がすべて載る
+        dirs4 = rt.run(parser.parse_args(common + ["--seeds", "1", "2", "3", "4", "--resume"]), out_root)
+        prompt4 = json.loads((dirs4[3] / "group05_personas.json").read_text(encoding="utf-8"))["messages"][1]["content"]
+        record4 = json.loads((dirs4[3] / "group05_reflection.json").read_text(encoding="utf-8"))
+        assert all(note in prompt4 for record in refl + [record4] for note in record["notes"])
+        assert record4["input"]["n_written"] == 3 * n_people
+        # 途中で止まった回（done.txt が無い）があれば止まる
+        (dirs4[3] / rt.DONE_FILE).unlink()
+        args_resume = parser.parse_args(common + ["--seeds", "1", "2", "3", "4", "--resume"])
+        try:
+            rt.run(args_resume, out_root)
+            raise AssertionError("途中の回があるのに止まらなかった")
+        except SystemExit as e:
+            assert "出力がある" in str(e)
+    print(f"s. 振り返り: OK（3 回 × {n_people} 人、notes {len(refl[0]['notes'])} 行、"
+          f"4 回目のプロンプト {len(prompt4)} 字）")
+
+
+def test_reflexion_prompt_variant() -> None:
+    """t. 振り返りのプロンプトの版：base は変わらない、pool_gap_first は 1 文足すだけ、args.json に残る、--replay で読み直す"""
+    d, n_people, n_personas = 5, 8, 4
+    parser = rt.build_parser()
+    common = ["--dry-run", "--groups", str(d), "--N", str(n_people), "--personas", str(n_personas)]
+    with tempfile.TemporaryDirectory() as tmp:
+        out_root = Path(tmp)
+        base_dirs = rt.run(parser.parse_args(common + ["--tag", "b", "--seeds", "1", "2"]), out_root)
+        gap_dirs = rt.run(parser.parse_args(common + ["--tag", "g", "--seeds", "1", "2",
+                                                      "--reflection-prompt", "pool_gap_first"]), out_root)
+        base_record = json.loads((base_dirs[1] / "group05_reflection.json").read_text(encoding="utf-8"))
+        gap_record = json.loads((gap_dirs[1] / "group05_reflection.json").read_text(encoding="utf-8"))
+        # (1) base は今までと同じ文：1 文が無く、時刻と割合を書かない 1 文の直前は 11/27 と同じ行
+        base_lines = base_record["messages"][1]["content"].splitlines()
+        assert rt.POOL_GAP_FIRST_LINE not in base_lines
+        words_only = base_lines.index("Write the notes in words only, with no clock times and no percentages.")
+        assert base_lines[words_only - 1].startswith("list of people. Describe kinds of people")
+        # (2) 入力が同じなら、pool_gap_first は base の時刻と割合の 1 文の前に 1 行足しただけ
+        inp = rt.input_from_json(base_record["input"])
+        base_msg = rt.reflection_messages(d, inp, 5, "base")
+        gap_msg = rt.reflection_messages(d, inp, 5, "pool_gap_first")
+        assert base_msg == base_record["messages"], "input_from_json で作り直しても同じプロンプト"
+        gap_lines = gap_msg[1]["content"].splitlines()
+        assert gap_lines == base_lines[:words_only] + [rt.POOL_GAP_FIRST_LINE] + base_lines[words_only:]
+        assert gap_record["messages"][1]["content"].count(rt.POOL_GAP_FIRST_LINE) == 1
+        assert not FORBIDDEN_IN_REFLECTION.search(rt.POOL_GAP_FIRST_LINE)
+        # (3) 版は args.json に残り、版の違う回を --resume で読むと止まる
+        assert json.loads((gap_dirs[1] / "args.json").read_text(encoding="utf-8"))["reflection_prompt"] == "pool_gap_first"
+        assert json.loads((base_dirs[1] / "args.json").read_text(encoding="utf-8"))["reflection_prompt"] == "base"
+        try:
+            rt.run(parser.parse_args(common + ["--tag", "g", "--seeds", "1", "2", "--resume"]), out_root)
+            raise AssertionError("版の違う回を読んだのに止まらなかった")
+        except SystemExit as e:
+            assert "版が今と違う" in str(e)
+        # (4) --replay：振り返りのある回だけを読み、回 × 群の記録と notes の表を書く
+        records = rt.replay_reflections([base_dirs[1]], [d], lambda g: trial.FakeChat(tg.load_rates20()[g]),
+                                        "pool_gap_first", 3, 5)
+        assert len(records) == 1 and records[0]["round"] == 2 and records[0]["seed"] == 2
+        assert records[0]["original_notes"] == base_record["notes"]
+        assert records[0]["messages"][1]["content"] == gap_msg[1]["content"], "入力と種は元の回と同じ"
+        rt.write_replay(records, out_root / "replay")
+        table = pd.read_csv(out_root / "replay" / "replay.csv")
+        assert set(table["which"]) == {"original", "pool_gap_first"}
+        assert len(table) == len(base_record["notes"]) + len(records[0]["notes"])
+        try:
+            rt.replay_reflections([base_dirs[0]], [d], lambda g: trial.FakeChat(tg.load_rates20()[g]), "base", 3, 5)
+            raise AssertionError("振り返りの無い 1 回目を読んだのに止まらなかった")
+        except SystemExit as e:
+            assert "reflection.json が無い" in str(e)
+    print(f"t. 振り返りの版: OK（pool_gap_first は 1 行足しただけ、読み直し {len(records)} 件）")
+
+
+# 骨組みの文に入れない語。回数の上限や「1 回だけ」を書くと、R1〜R4 の中身を教えることになる（主張 2）
+FORBIDDEN_IN_OUTLINE = re.compile(r"\brules?\b|\bonce\b|at most|\bonly\b|\bviolat", re.IGNORECASE)
+
+
+def test_outline_first() -> None:
+    """u. 骨組みを先に書かせる版：segments は今と同じ、outline_first は出力の形式の行だけが違う、1 回目の人物像を既存の回から読む"""
+    d, n_people, n_personas = 5, 6, 3
+    rates, part = tg.load_rates20()[d], tg.load_participation20()[d]
+    # (1) segments は今までと同じ system プロンプトと出力の型（Chat には None を渡す）
+    assert trial.diary_system_prompt("segments") == trial.SYSTEM_PROMPT and trial.diary_schema("segments") is None
+    assert trial.build_messages(d, "MEMORY. x")[0]["content"] == trial.SYSTEM_PROMPT
+    # (2) outline_first は、出力の形式の 1 行を OUTLINE_FORMAT_LINES に差し替えただけ。型は outline → segments の順
+    base_lines = trial.SYSTEM_PROMPT.split("\n")
+    k = base_lines.index(trial.SEGMENTS_FORMAT_LINE)
+    assert trial.diary_system_prompt("outline_first").split("\n") == \
+        base_lines[:k] + trial.OUTLINE_FORMAT_LINES + base_lines[k + 1:]
+    schema = trial.diary_schema("outline_first")
+    assert schema is not None and list(schema["properties"]) == ["outline", "segments"]
+    assert schema["properties"]["segments"] == trial.DIARY_SCHEMA["properties"]["segments"]
+    # (3) 足した行にルールの語が無い
+    assert not any(FORBIDDEN_IN_OUTLINE.search(line) for line in trial.OUTLINE_FORMAT_LINES)
+    # 1 人ぶんの呼び出し：型が渡り、jsonl に骨組みが残る。採点に使う X は segments から作る
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = RecordingChat(rates)
+        log_path = Path(tmp) / "outline.jsonl"
+        X, _ = trial.generate_group(d, "memory_person", n_people, rates, part, rec, seed=1, top_k=4, min_gap=0.03,
+                                    warmup=2, max_tries=3, log_path=log_path, diary_format="outline_first")
+        records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        assert all(m[0]["content"] == trial.diary_system_prompt("outline_first") for m in rec.messages)
+        assert all(r["diary_format"] == "outline_first" and len(r["outline"]) == 8 for r in records)
+        for r, row in zip(records, X):
+            slots, _ = trial.segments_to_slots(json.loads(r["content"])["segments"])
+            assert slots is not None and np.array_equal(slots, row)
+    # (4) 空回しで 2 回。1 回目の人物像は --first-personas の回から読み、args.json に書き方が残る
+    parser = rt.build_parser()
+    common = ["--dry-run", "--groups", str(d), "--N", str(n_people), "--personas", str(n_personas)]
+    with tempfile.TemporaryDirectory() as tmp:
+        out_root = Path(tmp)
+        source = rt.run(parser.parse_args(common + ["--tag", "s", "--seeds", "1"]), out_root)[0]
+        # 偽の応答の人物像は種しだいなので、読んだことが分かるよう元の回の一覧を書き換えておく
+        menu_path = source / "group05_personas.json"
+        menu = json.loads(menu_path.read_text(encoding="utf-8"))
+        menu["personas"] = [f"Read person {j}." for j in range(n_personas)]
+        menu_path.write_text(json.dumps(menu), encoding="utf-8")
+        dirs = rt.run(parser.parse_args(common + ["--tag", "o", "--seeds", "1", "2", "--diary-format", "outline_first",
+                                                  "--reflection-prompt", "pool_gap_first",
+                                                  "--first-personas", str(source)]), out_root)
+        first = json.loads((dirs[0] / "group05_personas.json").read_text(encoding="utf-8"))
+        assert first["personas"] == menu["personas"] and first["personas_from"] == source.name
+        second = json.loads((dirs[1] / "group05_personas.json").read_text(encoding="utf-8"))
+        assert second["personas_from"] == "" and second["personas"] != menu["personas"], "2 回目は LLM が書く"
+        saved = json.loads((dirs[1] / "args.json").read_text(encoding="utf-8"))
+        assert saved["diary_format"] == "outline_first"
+        assert saved["system_prompt"] == trial.diary_system_prompt("outline_first")
+        for p in dirs:
+            lines = (p / "group05_memory_person.jsonl").read_text(encoding="utf-8").splitlines()
+            assert all(json.loads(line)["outline"] for line in lines)
+        # 種が違う回を --first-personas に渡すと止まる。書き方の違う回を --resume で読むと止まる
+        for extra, message in ((["--tag", "x", "--seeds", "2", "--first-personas", str(source)], "設定が違う"),
+                               (["--tag", "o", "--seeds", "1", "2", "--resume",
+                                 "--reflection-prompt", "pool_gap_first"], "書き方が今と違う")):
+            try:
+                rt.run(parser.parse_args(common + extra), out_root)
+                raise AssertionError(f"止まらなかった: {extra}")
+            except SystemExit as e:
+                assert message in str(e), str(e)
+    print(f"u. 骨組みを先に書かせる版: OK（system プロンプトは {len(trial.OUTLINE_FORMAT_LINES) - 1} 行増、2 回 × {n_people} 人）")
+
+
 def main() -> None:
     """全テストを順に実行する"""
     test_segments_to_slots()
@@ -685,6 +906,9 @@ def main() -> None:
     test_personas()
     test_source_curve()
     test_mip_select()
+    test_reflexion()
+    test_reflexion_prompt_variant()
+    test_outline_first()
     print("すべて OK")
 
 
