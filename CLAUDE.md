@@ -51,6 +51,12 @@ LLM（オープンウェイト）に活動スケジュールを書かせ、社�
 ハイレベル国際学会へ論文を通すことを目指す。
 llm-wiki vault の Conference（一覧）に目指す学会の一覧がある。論文を通すために必要な水準を意識する。
 
+## 手法の一覧表（leaderboard）
+
+- 試した手法は、採らなかった手法も、今の基準より優れていなかった手法も、すべて `leaderboard/methods.csv` に行を足し、`.venv/bin/python src/build_leaderboard.py` で `outputs/leaderboard/` の表に載せる
+- 同じ手順を別の群で回したときは、新しい行を作らず、その手法の行の `labels` に選んだ集団の label を `;` で足す
+- 採否（`decision`）と理由は、設定書の線の判定どおりに書く
+
 ## データについて
 - このリポジトリは公表統計（集計表）だけを使う。個票は読まない
 - `data/` と `outputs/` は git で管理しない（`.gitignore` 済み）

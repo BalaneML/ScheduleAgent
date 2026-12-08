@@ -30,6 +30,34 @@ llm_memory_trial.py・schedule_metrics.py・score_pools.py と写し 3 つの単
        前の回までの notes がすべて載る。振り返りのプロンプトに R1〜R4・起床・就寝・系列の語が入らない。直前の回の本数の和が N で、
        2 回目の前は全員が選ばれる。出力は pool_coverage がそのまま読み、選んだ行は出どころの npz の行と一致する。
        --first-round の設定が違えば止まる。--resume では終わった回を読むだけにし、4 回目に 1〜3 回目の後の notes が載る
+    t. 振り返りのプロンプトの版: base は今までと同じ文、pool_gap_first は 1 文足すだけ。版は args.json に残り、--replay で読み直す
+    u. 骨組みを先に書かせる版（outline_first）: segments は今と同じ、outline_first は出力の形式の行だけが違い、jsonl に骨組みが残る
+    v. 群の文（generate_group の group_note）: 空なら今と一字一句同じプロンプト。空でなければ memory_day_text の代わりに
+       1 人目から全員に載り、1 人ぶんの条件は今と同じに引く。memory_person 以外では止まる
+    w. OPRO（opro_trial）: 空回しで 3 回書く。履歴の点数は npz から計算した値で、点数の悪い順に並ぶ。1 回目は参考として
+       コードのメモリを添える。差の表の行数とマスの値、見せない語、群の文が日記に載ること、--first-round・--resume
+    x. XML タグのプロンプト（--prompt-style xml）: plain は引数を渡さないときと一字一句同じ。xml はタグだけの行と空行を
+       除くと plain と同じ文になり（日記の system・user、人物像の一覧）、1 日と条件も plain と同じになる
+    y. 道具 table_gap（table_gap_text）: 手で数えた距離と、多すぎ・足りないマス、日次の活動が挙がる。差が無ければそう書く。
+       ルール・起床・就寝・切替の語を含まない
+    z. ReAct（--react-checks）: 空回しで、warmup までは 1 回で書き、その後は 1 回目に check だけを選ばせ、2 回確かめたら
+       submit だけを選ばせる。
+       種は重ならず、確定した 1 日は最後の応答の segments。jsonl に下書き・thought・observation が残る。併用できない設定で止まる
+    aa. 群の並列（--parallel-groups）: 空回しで、群を順に回した回と 3 本同時に回した回の npz・jsonl（秒数を除く）・
+        summary.csv（秒数と保存名を除く）が一致し、表の並びは --groups の順 × --conditions の順になる
+    ab. 人物像の写し（--personas-from）: 写し元の一覧がそのまま 1 人ずつ添えられ（LLM に書かせない）、personas.json に
+        写し元のパスが残る。人数が合わない・写し元が無い・--personas が無い、で止まる
+    ac. 種のランナー（run_seeds）: 同時に回す数の決め方。空回しの 2 種を同時に回し、done.txt・run.log・コードの記録ができる。
+        もう一度回すと飛ばし、done.txt の無いフォルダは消して回し直す。--seed・--parallel-groups を書くと止まる
+    ad. 手法の表（build_leaderboard）: 非劣の判定が手で求めた答えと一致し（同じ値の行は引き分け）、max・abs_min の向きを
+        そろえる。小さな採点 CSV・選び直しの出力・jsonl から、評価する集団・候補の本数・1 回ずつの平均と標準偏差・
+        1 本の秒数・床の倍率・負かした手法を正しく書き、横長の表は methods.csv の順に並ぶ。同じ行が 2 つのファイルにあれば
+        古いファイルを出どころにし、値が違えば止まる。methods.csv・metrics.csv の書き間違いで止まる
+    ae. ToT（--tot-branches）: 空回しで、ReAct の 1 回目だけ枝を書かせる。枝 0 の種と下書きは XR（枝なし）の 1 回目と同じで、
+        draft_distance が最小の枝で会話を続け、2 回目からは 1 本だけ書く。種は重ならず、枝は jsonl に残る。
+        tot_branches = 1 は引数を渡さないときと同じ生成物。合わない設定で止まる
+    af. 種ごとの写し元（run_seeds の {seed}・--personas-from の複数のフォルダ）: {seed} は種の番号に置き換わり、
+        種ごとの写し元の人物像が使われる。群ごとに、人物像があるフォルダが選ばれる
 
 g と j は DomainTransfer_trial が無い端末では飛ばす。r の後半は highspy が無い端末では飛ばす。場所は環境変数 DOMAIN_TRANSFER_ROOT で指定できる。
 
@@ -50,12 +78,15 @@ import pandas as pd
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import build_leaderboard as bl  # noqa: E402
 import compare_models as cm  # noqa: E402
 import llm_memory_trial as trial  # noqa: E402
 import mip_select as ms  # noqa: E402
+import opro_trial as opro  # noqa: E402
 import pool_coverage as pc  # noqa: E402
 import reflexion_trial as rt  # noqa: E402
 import rewrite_trial as rw  # noqa: E402
+import run_seeds as rs  # noqa: E402
 import schedule_metrics as sm  # noqa: E402
 import schedule_rules as sr  # noqa: E402
 import score_pools as sp  # noqa: E402
@@ -886,6 +917,612 @@ def test_outline_first() -> None:
     print(f"u. 骨組みを先に書かせる版: OK（system プロンプトは {len(trial.OUTLINE_FORMAT_LINES) - 1} 行増、2 回 × {n_people} 人）")
 
 
+def test_group_note() -> None:
+    """v. 群の文（group_note）：空なら今と同じ、空でなければ memory_day_text の代わりに 1 人目から載り、条件は同じに引く"""
+    d, n_people, warmup = 5, 8, 3
+    rates, part = tg.load_rates20()[d], tg.load_participation20()[d]
+    note = opro.note_memory_text(["More people take a bath in the evening.", "Fewer people work late."])
+    with tempfile.TemporaryDirectory() as tmp:
+        runs: dict[str, tuple[RecordingChat, np.ndarray, list[list[dict[str, Any]]]]] = {}
+        for name in ("default", "empty", "note"):
+            rec = RecordingChat(rates)
+            log_path = Path(tmp) / f"{name}.jsonl"
+            if name == "default":     # group_note を渡さない（今までの呼び方）
+                X, conds = trial.generate_group(d, "memory_person", n_people, rates, part, rec, seed=1, top_k=4,
+                                                min_gap=0.03, warmup=warmup, max_tries=3, log_path=log_path)
+            else:
+                X, conds = trial.generate_group(d, "memory_person", n_people, rates, part, rec, seed=1, top_k=4,
+                                                min_gap=0.03, warmup=warmup, max_tries=3, log_path=log_path,
+                                                group_note="" if name == "empty" else note)
+            runs[name] = (rec, X, conds)
+        # (1) 空なら、引数を渡さないときとプロンプトが一字一句同じ
+        assert runs["default"][0].messages == runs["empty"][0].messages
+        # (2) 偽の応答は種だけで決まるので、1 日も条件も同じになる（条件の乱数の並びがずれていない）
+        assert np.array_equal(runs["default"][1], runs["note"][1]) and runs["default"][2] == runs["note"][2]
+        # (3) 群の文は 1 人目から全員に載り、コードのメモリ（MEMORY.）は載らない。条件の文は warmup の後に後ろへ付く
+        for i, messages in enumerate(runs["note"][0].messages):
+            user = messages[1]["content"]
+            assert note in user and "MEMORY." not in user
+            memory = user.split("\n\n", 1)[1]
+            expected = "\n\n".join(t for t in (note, trial.person_text(runs["note"][2][i])) if t)
+            assert memory == expected, f"{i} 人目の memory"
+            if i < warmup:
+                assert memory == note
+        assert sum(1 for c in runs["note"][2] if c) > 0, "warmup の後に条件が付く人がいる"
+        assert all("MEMORY." in m[1]["content"] for m in runs["default"][0].messages[warmup:])
+    try:
+        trial.generate_group(d, "memory_day", 2, rates, part, trial.FakeChat(rates), seed=1, top_k=4, min_gap=0.03,
+                             warmup=1, max_tries=3, log_path=Path(tempfile.gettempdir()) / "unused.jsonl",
+                             group_note=note)
+        raise AssertionError("memory_person 以外で group_note を渡したのに止まらなかった")
+    except ValueError as e:
+        assert "memory_person" in str(e)
+    print(f"v. 群の文: OK（{n_people} 人、空なら今と同じ、群の文 {len(note)} 字）")
+
+
+def test_opro() -> None:
+    """w. OPRO の回：空回しで 3 回書く。履歴の点数と並び、差の表、見せない語、群の文が日記に載ること、--first-round・--resume"""
+    d, n_people, n_personas = 5, 8, 4
+    rates, part = tg.load_rates20()[d], tg.load_participation20()[d]
+    parser = opro.build_parser()
+    common = ["--dry-run", "--groups", str(d), "--N", str(n_people), "--personas", str(n_personas), "--max-lines", "4",
+              "--tag", "t"]
+    with tempfile.TemporaryDirectory() as tmp:
+        out_root = Path(tmp)
+        dirs = opro.run(parser.parse_args(common + ["--seeds", "1", "2", "3"]), out_root)
+        assert [p.name for p in dirs] == [f"llm_dry_N{n_people}_seed{s}_t" for s in (1, 2, 3)]
+        assert not (dirs[0] / "group05_opro.json").exists(), "前の回が無い 1 回目はコードのメモリで書く"
+        records = [json.loads((p / "group05_opro.json").read_text(encoding="utf-8")) for p in dirs[1:]]
+        # (1) 人物像の一覧のプロンプトは llm_memory_trial の --personas と同じ
+        for p in dirs:
+            menu = json.loads((p / "group05_personas.json").read_text(encoding="utf-8"))
+            assert menu["messages"] == trial.persona_menu_messages(d, n_personas)
+        # (2) 履歴：前の回の数だけあり、点数は npz から計算した値。1 回目は参考で、条件の文を外したコードのメモリを添える
+        assert [len(r["history"]) for r in records] == [1, 2]
+        for r in records:
+            for h, run_dir in zip(r["history"], dirs):
+                X_run = np.load(run_dir / "group05_memory_person.npz")["X"]
+                assert opro.round_score(X_run, rates, part)._asdict() == {k: h[k] for k in opro.RoundScore._fields}
+        reference = records[0]["history"][0]
+        assert reference["kind"] == "reference" and reference["example_memory"].startswith("MEMORY.")
+        assert "This person (" not in reference["example_memory"]
+        assert records[1]["history"][1]["note"] == records[0]["note"]
+        assert records[1]["history"][1]["score"] == records[0]["score"]["score"], "この回の点数が次の回の履歴に入る"
+        # (3) プロンプト：履歴は点数の悪い順（最良が最後）。R1〜R4・起床・就寝・系列の語が無い
+        prompt = records[1]["messages"][1]["content"]
+        order = sorted(records[1]["history"], key=lambda h: -h["score"])
+        positions = [prompt.index(f"Round {h['round']} ") for h in order]
+        assert positions == sorted(positions)
+        for r in records:
+            assert r["messages"][0]["content"] == opro.OPTIMIZER_SYSTEM_PROMPT
+            assert not FORBIDDEN_IN_REFLECTION.search(r["messages"][0]["content"] + r["messages"][1]["content"])
+        # (4) 差の表：直前の回の行動者率 20 行と、時刻別の表 2 枚（見出し＋20 行）。差の表の 1 マスを確かめる
+        gap_lines = records[0]["gap_text"].splitlines()
+        assert sum(1 for ln in gap_lines if ln.startswith("- ")) == 20
+        assert sum(1 for ln in gap_lines if ln.startswith("Hour starting at:")) == 2
+        X1 = np.load(dirs[0] / "group05_memory_person.npz")["X"]
+        diff = (trial.hourly_mean(sm.slot_rates(X1)) - trial.hourly_mean(rates)) * 100
+        sleep_rows = [ln for ln in gap_lines if ln.startswith("Sleep: ")]
+        cell = sleep_rows[1].split(": ", 1)[1].split()[0]
+        assert cell == ("." if abs(diff[0, 0]) < 3 else f"{diff[0, 0]:+.0f}"), "差の表の睡眠・04 時台"
+        # (5) 群の文：note は上限行以内。書く係には 1 人目から群の文が載り、コードのメモリは載らない
+        for r, p in zip(records, dirs[1:]):
+            assert 1 <= len(r["note"]) <= 4 and r["group_note"] == opro.note_memory_text(r["note"])
+            log = [json.loads(line) for line in (p / "group05_memory_person.jsonl").read_text(encoding="utf-8").splitlines()]
+            assert all(row["memory"].startswith(r["group_note"]) and "MEMORY." not in row["memory"] for row in log)
+        # (6) 出力は pool_coverage がそのまま読む
+        assert len(pc.collect_candidates(dirs, [], d, ["memory_person"]).X) == 3 * n_people
+        # (7) --first-round：設定が違えば止まる。同じなら、その回を 1 回目として 2 回目から書く
+        try:
+            opro.run(parser.parse_args(common + ["--N", "6", "--tag", "u", "--seeds", "9", "--first-round", str(dirs[0])]),
+                     out_root)
+            raise AssertionError("1 回目と N が違うのに止まらなかった")
+        except SystemExit as e:
+            assert "設定が違う" in str(e)
+        dirs_f = opro.run(parser.parse_args(common + ["--tag", "f", "--seeds", "9", "--first-round", str(dirs[0])]),
+                          out_root)
+        record_f = json.loads((dirs_f[1] / "group05_opro.json").read_text(encoding="utf-8"))
+        assert record_f["previous_rounds"] == [dirs[0].name] and record_f["history"][0]["kind"] == "reference"
+        # (8) --resume：終わった 3 回は読むだけ。4 回目の履歴は 3 件。途中で止まった回があれば止まる
+        dirs4 = opro.run(parser.parse_args(common + ["--seeds", "1", "2", "3", "4", "--resume"]), out_root)
+        record4 = json.loads((dirs4[3] / "group05_opro.json").read_text(encoding="utf-8"))
+        assert len(record4["history"]) == 3 and record4["history"][2]["note"] == records[1]["note"]
+        (dirs4[3] / opro.DONE_FILE).unlink()
+        try:
+            opro.run(parser.parse_args(common + ["--seeds", "1", "2", "3", "4", "--resume"]), out_root)
+            raise AssertionError("途中の回があるのに止まらなかった")
+        except SystemExit as e:
+            assert "出力がある" in str(e)
+    print(f"w. OPRO: OK（3 回 × {n_people} 人、3 回目のプロンプト {len(prompt)} 字）")
+
+
+TAG_LINE = re.compile(r"^</?[a-z_]+>$")
+
+
+def _strip_tags(text: str) -> list[str]:
+    """テスト用。タグだけの行と空行を除いた行の並び（xml と plain の文が同じかを比べる）"""
+    return [line for line in text.split("\n") if line and not TAG_LINE.match(line)]
+
+
+def test_xml_prompt() -> None:
+    """x. XML タグのプロンプト：plain は今と同じ、xml はタグを外すと plain と同じ文、1 日と条件も同じ"""
+    d, n_people, warmup = 10, 9, 3
+    rates, part = tg.load_rates20()[d], tg.load_participation20()[d]
+    # (1) 日記の system と人物像の一覧
+    for diary_format in trial.DIARY_FORMATS:
+        plain = trial.diary_system_prompt(diary_format)
+        xml = trial.diary_system_prompt(diary_format, "xml")
+        assert plain == trial.diary_system_prompt(diary_format, "plain") and _strip_tags(xml) == _strip_tags(plain)
+        assert all(f"<{tag}>" in xml for tag in ("role", "rules", "activities", "output_format"))
+    assert trial.diary_system_prompt("segments") == trial.SYSTEM_PROMPT
+    for hint in ("", "Add more people who bathe in the evening."):
+        plain_m = trial.persona_menu_messages(d, 20, hint)
+        xml_m = trial.persona_menu_messages(d, 20, hint, "xml")
+        assert plain_m == trial.persona_menu_messages(d, 20, hint, "plain")
+        assert [_strip_tags(m["content"]) for m in xml_m] == [_strip_tags(m["content"]) for m in plain_m]
+        assert "<instruction>" in xml_m[1]["content"] and "<output_format>" in xml_m[1]["content"]
+    # (2) 1 群ぶん：plain と xml で同じ種なら 1 日と条件が同じ（偽の応答は種だけで決まる）。user の文もタグを外すと同じ
+    with tempfile.TemporaryDirectory() as tmp:
+        runs: dict[str, tuple[RecordingChat, np.ndarray, list[list[dict[str, Any]]]]] = {}
+        for style in ("default", "plain", "xml"):
+            rec = RecordingChat(rates)
+            kwargs: dict[str, Any] = {} if style == "default" else {"prompt_style": style}
+            X, conds = trial.generate_group(d, "memory_person", n_people, rates, part, rec, seed=2, top_k=4,
+                                            min_gap=0.03, warmup=warmup, max_tries=3,
+                                            log_path=Path(tmp) / f"{style}.jsonl", personas=["A retired teacher."],
+                                            **kwargs)
+            runs[style] = (rec, X, conds)
+        assert runs["default"][0].messages == runs["plain"][0].messages
+        assert np.array_equal(runs["plain"][1], runs["xml"][1]) and runs["plain"][2] == runs["xml"][2]
+        for i, (m_plain, m_xml) in enumerate(zip(runs["plain"][0].messages, runs["xml"][0].messages)):
+            assert _strip_tags(m_xml[1]["content"]) == _strip_tags(m_plain[1]["content"]), f"{i} 人目の user"
+            user = m_xml[1]["content"]
+            assert user.startswith("<instruction>\n") and "<person>" in user and "<persona>" in user
+            if i >= warmup:
+                assert "<memory>" in user and "<hourly_gap>" in user
+                assert ("<conditions>" in user) == bool(runs["xml"][2][i])
+            else:
+                assert "<memory>" not in user
+        records = [json.loads(line) for line in (Path(tmp) / "xml.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert all(r["prompt_style"] == "xml" and r["react_steps"] == [] for r in records)
+    try:
+        trial.build_messages(d, "", prompt_style="json")
+        raise AssertionError("知らない prompt_style で止まらなかった")
+    except ValueError as e:
+        assert "prompt_style" in str(e)
+    print(f"x. XML タグのプロンプト: OK（system {len(trial.diary_system_prompt('segments', 'xml').splitlines())} 行、"
+          f"{n_people} 人の user がタグを外すと plain と同じ）")
+
+
+def test_table_gap() -> None:
+    """y. 道具 table_gap：手で数えた距離・マス・日次の活動が挙がり、差が無ければそう書く。見せない語を含まない"""
+    target = np.zeros((tg.NUM_ACT20, tg.NUM_SLOTS))
+    target[SLEEP], target[MEALS] = 0.5, 0.5             # どの時刻も半数が睡眠、半数が食事
+    part = np.zeros(tg.NUM_ACT20)
+    part[SLEEP], part[MEALS] = 0.5, 0.5
+    X_done = np.full((3, tg.NUM_SLOTS), SLEEP, dtype=np.int8)
+    # (1) 全部睡眠の下書き：足した後は睡眠 100%・食事 0%。距離は (50 + 50) / 20 = 5.00 ポイントのまま
+    text = trial.table_gap_text(X_done, target, part, np.full(tg.NUM_SLOTS, SLEEP, dtype=np.int8), top_k=3, min_gap=0.03)
+    lines = text.split("\n")
+    assert "5.00 now, 5.00 with your draft." in text and "diary 4" in lines[0]
+    k_over = lines.index("Hours where your draft adds to an activity that already has too MANY people:")
+    assert lines[k_over + 1:k_over + 4] == [f"- Sleep, {trial.hour_label(h)}: survey 50%, with your draft 100%"
+                                            for h in range(3)]
+    k_under = lines.index("Hours where too FEW people are doing an activity and your draft does something else:")
+    assert lines[k_under + 1] == "- Meals, 04:00-05:00: survey 50%, with your draft 0%; your draft: Sleep"
+    assert "- Sleep: survey 50%, with your draft 100%" in lines and "- Meals: survey 50%, with your draft 0%" in lines
+    # (2) 全部食事の下書き：睡眠 75%・食事 25% で距離は 2.50。多すぎの睡眠は下書きに無く、足りない食事は下書きが主にしている
+    text = trial.table_gap_text(X_done, target, part, np.full(tg.NUM_SLOTS, MEALS, dtype=np.int8), top_k=3, min_gap=0.03)
+    assert "5.00 now, 2.50 with your draft." in text and "No large differences remain around your draft." in text
+    # (3) 実際の群で、見せない語を含まない。道具の説明にも含まない
+    rates, part_d = tg.load_rates20()[5], tg.load_participation20()[5]
+    X = _fake_rows(rates, 8, 1)
+    text = trial.table_gap_text(X[:7], rates, part_d, X[7], top_k=6, min_gap=0.03)
+    assert not FORBIDDEN_IN_REFLECTION.search(text) and not FORBIDDEN_IN_REFLECTION.search(trial.react_tool_text(2))
+    assert sum(1 for line in text.split("\n") if line.startswith("- ")) <= 6 * 4
+    print(f"y. 道具 table_gap: OK（手で数えた距離 5.00 → 5.00・2.50、実際の群で {len(text.splitlines())} 行）")
+
+
+class SchemaRecordingChat(RecordingChat):
+    """テスト用。メッセージに加えて、種と出力の型も記録する"""
+
+    def __init__(self, target: np.ndarray) -> None:
+        super().__init__(target)
+        self.seeds: list[int] = []
+        self.schemas: list[dict[str, Any] | None] = []
+
+    def chat(self, messages: list[dict[str, str]], seed: int, schema: dict[str, Any] | None = None,
+             max_tokens: int | None = None) -> tuple[str, dict[str, Any]]:
+        """種と型を記録してから、偽の応答を返す"""
+        self.seeds.append(seed)
+        self.schemas.append(schema)
+        return super().chat(messages, seed, schema, max_tokens)
+
+
+def test_react() -> None:
+    """z. ReAct：warmup までは 1 回、その後は check 2 回で打ち切り、最後の segments を採る。記録と止まる設定、直し方の 1 文"""
+    d, n_people, warmup, checks = 10, 6, 3, 2
+    rates, part = tg.load_rates20()[d], tg.load_participation20()[d]
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = SchemaRecordingChat(rates)
+        log_path = Path(tmp) / "react.jsonl"
+        X, _ = trial.generate_group(d, "memory_person", n_people, rates, part, rec, seed=4, top_k=6, min_gap=0.03,
+                                    warmup=warmup, max_tries=3, log_path=log_path, prompt_style="xml",
+                                    react_checks=checks)
+        records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        # (1) 応答の数：warmup までは 1 人 1 回、その後は 1 人 (checks + 1) 回。種はすべて違う
+        assert len(rec.seeds) == warmup + (n_people - warmup) * (checks + 1) and len(set(rec.seeds)) == len(rec.seeds)
+        for r in records[:warmup]:
+            assert r["react_steps"] == [] and r["react_checks"] == 0 and r["tries"] == 1
+        assert all(s is None for s in rec.schemas[:warmup]) and "<tool>" not in rec.messages[0][1]["content"]
+        # (2) warmup の後：check → check → submit。最後の型は submit だけ。会話は 1 回ごとに 2 通ずつ伸びる
+        for j, r in enumerate(records[warmup:]):
+            steps = r["react_steps"]
+            assert [st["action"] for st in steps] == ["check", "check", "submit"] and r["react_checks"] == checks
+            assert all("observation" in st for st in steps[:2]) and "observation" not in steps[2]
+            assert np.array_equal(np.array(steps[-1]["row"], dtype=np.int8), X[warmup + j])
+            assert r["content"] == steps[-1]["content"] and r["tries"] == checks + 1
+            base = warmup + j * (checks + 1)
+            for t in range(checks + 1):
+                schema = rec.schemas[base + t]
+                assert schema is not None
+                expected = ["check"] if t == 0 else ["submit"] if t == checks else ["check", "submit"]
+                assert schema["properties"]["action"]["enum"] == expected, f"{t} 回目の型"
+                assert len(rec.messages[base + t]) == 2 + 2 * t
+            assert "<tool>" in rec.messages[base][1]["content"]
+            assert rec.messages[base + 1][-1]["content"].startswith("<observation>\n")
+            assert rec.messages[base + 2][-1]["content"].endswith('the action must be "submit".')
+    # (3) 併用できない設定で止まる
+    bad_settings: list[tuple[dict[str, Any], str]] = [({"diary_format": "outline_first", "react_checks": 1}, "segments"),
+                                                       ({"react_checks": 4}, "10 回"),
+                                                       ({"group_note": "NOTE", "prompt_style": "xml"}, "plain")]
+    for kwargs, message in bad_settings:
+        try:
+            trial.generate_group(d, "memory_person", warmup + 1, rates, part, trial.FakeChat(rates), seed=1, top_k=6,
+                                 min_gap=0.03, warmup=warmup, max_tries=3,
+                                 log_path=Path(tempfile.gettempdir()) / "unused.jsonl", **kwargs)
+            raise AssertionError(f"止まらなかった: {kwargs}")
+        except ValueError as e:
+            assert message in str(e), str(e)
+    print(f"z. ReAct: OK（{n_people} 人、応答 {len(rec.seeds)} 回、warmup の後は check {checks} 回で打ち切り）")
+    # (4) 直し方の 1 文：none は今までと同じ文、boundary は最後に 1 行だけ足す。知らない名前は止める
+    assert trial.react_tool_text(checks) == trial.react_tool_text(checks, "none")
+    plain_tool, hinted = trial.react_tool_text(checks), trial.react_tool_text(checks, "boundary")
+    assert hinted == plain_tool + "\n" + trial.REACT_HINTS["boundary"]
+    assert not FORBIDDEN_IN_REFLECTION.search(hinted)
+    try:
+        trial.react_tool_text(checks, "unknown")
+        raise AssertionError("知らない react_hint で止まらない")
+    except ValueError:
+        pass
+    with tempfile.TemporaryDirectory() as tmp:
+        rec = SchemaRecordingChat(rates)
+        log_path = Path(tmp) / "hint.jsonl"
+        trial.generate_group(d, "memory_person", 4, rates, part, rec, seed=4, top_k=6, min_gap=0.03, warmup=3,
+                             max_tries=3, log_path=log_path, prompt_style="xml", react_checks=checks,
+                             react_hint="boundary")
+        records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+        assert [r["react_hint"] for r in records] == ["none"] * 3 + ["boundary"]
+        assert trial.REACT_HINTS["boundary"] in rec.messages[3][1]["content"]
+
+
+def dry_trial_argv(out_root: Path, tag: str, groups: list[int], extra: list[str] | None = None) -> list[str]:
+    """aa〜ac で使う、空回しの llm_memory_trial.py の引数（--seed は付けない）"""
+    return ["--dry-run", "--out-root", str(out_root), "--tag", tag, "--groups", *map(str, groups),
+            "--conditions", "none", "memory_person", "--N", "8", "--warmup", "3", "--personas", "3", *(extra or [])]
+
+
+def jsonl_without_seconds(path: Path) -> list[dict[str, Any]]:
+    """jsonl を読み、回すたびに変わる所要時間（seconds）を除く"""
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    return [{k: v for k, v in r.items() if k != "seconds"} for r in rows]
+
+
+def test_parallel_groups() -> None:
+    """aa. 群を同時に回しても、順に回したときと同じ生成物・同じ並びの表になる"""
+    groups = [5, 0, 10]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        seq = trial.run_trial(trial.parse_args([*dry_trial_argv(root, "seq", groups), "--seed", "3"]))
+        par = trial.run_trial(trial.parse_args([*dry_trial_argv(root, "par", groups), "--seed", "3",
+                                                "--parallel-groups", "3"]))
+        for d in groups:
+            for condition in ("none", "memory_person"):
+                name = f"group{d:02d}_{condition}"
+                assert np.array_equal(np.load(seq / f"{name}.npz")["X"], np.load(par / f"{name}.npz")["X"]), name
+                assert jsonl_without_seconds(seq / f"{name}.jsonl") == jsonl_without_seconds(par / f"{name}.jsonl")
+        s_seq, s_par = pd.read_csv(seq / "summary.csv"), pd.read_csv(par / "summary.csv")
+        assert list(zip(s_par["group"], s_par["condition"])) == [(d, c) for d in groups
+                                                                  for c in ("none", "memory_person")]
+        drop = ["stem", "minutes"]
+        pd.testing.assert_frame_equal(s_seq.drop(columns=drop), s_par.drop(columns=drop))
+        for table in ("curve.csv", "participation.csv"):
+            pd.testing.assert_frame_equal(pd.read_csv(seq / table).drop(columns=["stem"]),
+                                          pd.read_csv(par / table).drop(columns=["stem"]))
+        assert json.loads((par / "args.json").read_text(encoding="utf-8"))["parallel_groups"] == 3
+    print(f"aa. 群の並列: OK（群 {groups} を順と 3 本同時で回し、生成物と表が一致）")
+
+
+def test_personas_from() -> None:
+    """ab. --personas-from：写し元の人物像をそのまま使い、写し元を記録する。合わない設定で止まる"""
+    d, own = 5, ["Alpha person.", "Beta person.", "Gamma person."]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src = root / "src_run"
+        src.mkdir()
+        (src / f"group{d:02d}_personas.json").write_text(json.dumps({"group": d, "personas": own, "content": "C"}),
+                                                          encoding="utf-8")
+        out = trial.run_trial(trial.parse_args([*dry_trial_argv(root, "copy", [d]), "--seed", "1",
+                                                "--personas-from", str(src)]))
+        record = json.loads((out / f"group{d:02d}_personas.json").read_text(encoding="utf-8"))
+        assert record["personas"] == own and record["content"] == "C"
+        assert record["copied_from"] == str(src / f"group{d:02d}_personas.json")
+        used = [r["persona"] for r in jsonl_without_seconds(out / f"group{d:02d}_memory_person.jsonl")]
+        assert set(used) == set(own), "写し元の 3 人だけが添えられる（偽の LLM の人物像は使わない）"
+        # 人数が違う・写し元に群が無い、は群のスレッドで止まり、run_trial がその例外を投げ直す
+        bad_runs: list[tuple[list[str], type[Exception]]] = [
+            (["--personas", "4", "--personas-from", str(src)], ValueError),
+            (["--groups", "0", "--personas-from", str(src)], FileNotFoundError)]
+        for k, (extra, error) in enumerate(bad_runs):
+            try:
+                trial.run_trial(trial.parse_args([*dry_trial_argv(root, f"bad{k}", [d]), "--seed", "1", *extra]))
+                raise AssertionError(f"止まらなかった: {extra}")
+            except error:
+                pass
+        try:
+            trial.parse_args(["--dry-run", "--personas-from", str(src)])
+            raise AssertionError("--personas なしの --personas-from で止まらない")
+        except SystemExit:
+            pass
+    print("ab. 人物像の写し: OK（写し元の 3 人をそのまま使い、写し元を記録。合わない設定で止まる）")
+
+
+def test_run_seeds() -> None:
+    """ac. 種のランナー：同時に回す数、done.txt での飛ばし、途中のフォルダの回し直し、コードの記録"""
+    # (1) 同時に回す数：積はスロット数以下。群がスロットより多ければ群をスロット数まで
+    assert rs.plan_parallel(2, 4) == (2, 2) and rs.plan_parallel(2, 1) == (1, 1)
+    assert rs.plan_parallel(6, 4) == (1, 4) and rs.plan_parallel(1, 4) == (4, 1) and rs.plan_parallel(3, 8) == (2, 3)
+    groups, seeds = [5, 0], [1, 2]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        argv = dry_trial_argv(root, "runner", groups)
+        dirs = {s: root / trial.run_stem("dry", 8, s, "runner") for s in seeds}
+        # (2) 2 種を同時に回す：どちらにも終わりの印・ログ・コードの記録が残り、子には --parallel-groups 2 が渡る
+        assert rs.run_seeds(seeds, 4, argv)
+        for s, out in dirs.items():
+            for name in ("done.txt", "run.log", "code_version.txt", "code.patch", "summary.csv"):
+                assert (out / name).exists(), f"種 {s} の {name}"
+            assert "# md5" in (out / "code_version.txt").read_text(encoding="utf-8")
+            assert json.loads((out / "args.json").read_text(encoding="utf-8"))["parallel_groups"] == 2
+            assert list(pd.read_csv(out / "summary.csv")["group"].unique()) == groups
+        # (3) もう一度回すと、終わった種は飛ばす（done.txt は書き直さない）
+        stamp = {s: (out / "done.txt").read_text(encoding="utf-8") for s, out in dirs.items()}
+        mtime = {s: (out / "done.txt").stat().st_mtime_ns for s, out in dirs.items()}
+        assert rs.run_seeds(seeds, 4, argv)
+        assert all((out / "done.txt").stat().st_mtime_ns == mtime[s] for s, out in dirs.items())
+        # (4) done.txt の無いフォルダは途中で止まったものとして消し、回し直す
+        (dirs[2] / "done.txt").unlink()
+        (dirs[2] / "leftover.txt").write_text("x", encoding="utf-8")
+        assert rs.run_seeds(seeds, 4, argv)
+        assert not (dirs[2] / "leftover.txt").exists() and (dirs[2] / "done.txt").exists()
+        assert (dirs[1] / "done.txt").read_text(encoding="utf-8") == stamp[1]
+        # (5) 子が失敗した種は done.txt を置かず False を返す（--groups 99 は無い群）
+        assert not rs.run_seeds([7], 4, dry_trial_argv(root, "fail", [99]))
+        assert not (root / trial.run_stem("dry", 8, 7, "fail") / "done.txt").exists()
+    # (6) ランナーが付ける引数を -- の後ろに書くと止まる
+    for reserved in (["--seed", "3"], ["--parallel-groups", "2"]):
+        try:
+            rs.run_seeds([1], 4, ["--dry-run", *reserved])
+            raise AssertionError(f"止まらなかった: {reserved}")
+        except ValueError:
+            pass
+    print(f"ac. 種のランナー: OK（種 {seeds} を同時に回し、飛ばし・回し直し・失敗の扱いを確認）")
+
+
+def test_tot() -> None:
+    """ae. ToT：1 回目だけ枝を書き、枝 0 は XR の 1 回目と同じ。最小の距離の枝で続け、枝は jsonl に残る。止まる設定"""
+    d, n_people, warmup, checks, n_branches = 10, 6, 3, 2, 3
+    rates, part = tg.load_rates20()[d], tg.load_participation20()[d]
+    common: dict[str, Any] = {"top_k": 6, "min_gap": 0.03, "warmup": warmup, "max_tries": 3, "prompt_style": "xml",
+                              "react_checks": checks}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        runs: dict[str, tuple[np.ndarray, list[dict[str, Any]], SchemaRecordingChat]] = {}
+        variants: list[tuple[str, dict[str, Any]]] = [("xr", {}), ("one", {"tot_branches": 1}),
+                                                       ("tot", {"tot_branches": n_branches})]
+        for name, extra in variants:
+            rec = SchemaRecordingChat(rates)
+            log_path = root / f"{name}.jsonl"
+            X, _ = trial.generate_group(d, "memory_person", n_people, rates, part, rec, seed=4, log_path=log_path,
+                                        **common, **extra)
+            runs[name] = (X, jsonl_without_seconds(log_path), rec)
+        X_xr, rec_xr, chat_xr = runs["xr"]
+        X_tot, rec_tot, chat_tot = runs["tot"]
+        # (1) tot_branches = 1 は引数を渡さないとき（XR）と同じ生成物・同じ種
+        assert np.array_equal(runs["one"][0], X_xr) and runs["one"][1] == rec_xr and runs["one"][2].seeds == chat_xr.seeds
+        assert all("branches" not in st for r in rec_xr for st in r["react_steps"])
+        # (2) 応答の数：warmup の後は 1 人 (checks + 1) + (n_branches − 1) 回。種はすべて違う
+        per_person = checks + 1 + n_branches - 1
+        assert len(chat_tot.seeds) == warmup + (n_people - warmup) * per_person
+        assert len(set(chat_tot.seeds)) == len(chat_tot.seeds)
+        assert rec_tot[:warmup] == rec_xr[:warmup] and np.array_equal(X_tot[:warmup], X_xr[:warmup])
+        for j, r in enumerate(rec_tot[warmup:]):
+            i = warmup + j
+            steps = r["react_steps"]
+            first, branches = steps[0], steps[0]["branches"]
+            assert r["tot_branches"] == n_branches and r["tries"] == per_person
+            assert [b["branch"] for b in branches] == list(range(n_branches))
+            assert all("branches" not in st for st in steps[1:]), "2 回目からは枝を書かない"
+            # (3) 枝 0 の種と下書きは XR の 1 回目と同じ（偽の LLM の下書きは種だけで決まる）
+            base_tot, base_xr = warmup + j * per_person, warmup + j * (checks + 1)
+            assert chat_tot.seeds[base_tot] == chat_xr.seeds[base_xr] == trial.branch_seed(4, i, 0, 0, 3)
+            assert chat_tot.seeds[base_tot + 1:base_tot + n_branches] == [trial.branch_seed(4, i, b, 0, 3)
+                                                                         for b in range(1, n_branches)]
+            assert branches[0]["row"] == rec_xr[i]["react_steps"][0]["row"]
+            # (4) 選ぶのは、書き終えた人に足したときの距離が最小の枝（同じなら番号の小さい枝）。その枝で会話を続ける
+            distances = [trial.draft_distance(X_tot[:i], rates, np.array(b["row"], dtype=np.int8)) for b in branches]
+            assert [b["distance"] for b in branches] == [round(x, 4) for x in distances]
+            chosen = int(np.argmin(distances))
+            assert first["chosen_branch"] == chosen and first["row"] == branches[chosen]["row"]
+            assert first["content"] == branches[chosen]["content"]
+            assert chat_tot.messages[base_tot + n_branches][-2] == {"role": "assistant",
+                                                                    "content": branches[chosen]["content"]}
+            # 枝はすべて同じ会話（最初のメッセージ）から書く
+            assert all(chat_tot.messages[base_tot + b] == chat_tot.messages[base_tot] for b in range(n_branches))
+            # 2 回目の種は本筋の通し番号のまま（XR の 2 回目と同じ式）
+            assert chat_tot.seeds[base_tot + n_branches] == trial.branch_seed(4, i, 0, 1, 3)
+            assert np.array_equal(np.array(steps[-1]["row"], dtype=np.int8), X_tot[i])
+    # (5) 合わない設定で止まる
+    bad_settings: list[tuple[dict[str, Any], str]] = [({"tot_branches": 3}, "react_checks"),
+                                                       ({"tot_branches": 5, "react_checks": 2}, "枝の応答"),
+                                                       ({"tot_branches": 0, "react_checks": 2}, "1 以上")]
+    for kwargs, message in bad_settings:
+        try:
+            trial.generate_group(d, "memory_person", warmup + 1, rates, part, trial.FakeChat(rates), seed=1, top_k=6,
+                                 min_gap=0.03, warmup=warmup, max_tries=3,
+                                 log_path=Path(tempfile.gettempdir()) / "unused.jsonl", **kwargs)
+            raise AssertionError(f"止まらなかった: {kwargs}")
+        except ValueError as e:
+            assert message in str(e), str(e)
+    for argv in (["--dry-run", "--tot-branches", "3"], ["--dry-run", "--react-checks", "2", "--tot-branches", "0"]):
+        try:
+            trial.parse_args(argv)
+            raise AssertionError(f"止まらなかった: {argv}")
+        except SystemExit:
+            pass
+    print(f"ae. ToT: OK（{n_people} 人、枝 {n_branches} 本、応答 {len(chat_tot.seeds)} 回。枝 0 は XR の 1 回目と同じ）")
+
+
+def test_seed_placeholder() -> None:
+    """af. run_seeds の {seed} と --personas-from の複数のフォルダ：種ごと・群ごとの写し元の人物像を使う"""
+    assert rs.seed_argv(["--personas-from", "a/seed{seed}_x", "b", "--tag", "t"], 42) == \
+        ["--personas-from", "a/seed42_x", "b", "--tag", "t"]
+    groups, seeds = [5, 0], [1, 2]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        # 群 5 の人物像は first_seed{s}、群 0 の人物像は second_seed{s} だけにある
+        for s in seeds:
+            for d, folder in ((5, "first"), (0, "second")):
+                src = root / f"{folder}_seed{s}"
+                src.mkdir()
+                personas = [f"Person {k} of group {d}, seed {s}." for k in range(3)]
+                (src / f"group{d:02d}_personas.json").write_text(
+                    json.dumps({"group": d, "personas": personas, "content": "C"}), encoding="utf-8")
+        argv = dry_trial_argv(root, "placeholder", groups,
+                              ["--personas-from", str(root / "first_seed{seed}"), str(root / "second_seed{seed}")])
+        assert rs.run_seeds(seeds, 4, argv)
+        for s in seeds:
+            out = root / trial.run_stem("dry", 8, s, "placeholder")
+            for d, folder in ((5, "first"), (0, "second")):
+                record = json.loads((out / f"group{d:02d}_personas.json").read_text(encoding="utf-8"))
+                assert record["copied_from"] == str(root / f"{folder}_seed{s}" / f"group{d:02d}_personas.json")
+                used = {r["persona"] for r in jsonl_without_seconds(out / f"group{d:02d}_memory_person.jsonl")}
+                assert used == {f"Person {k} of group {d}, seed {s}." for k in range(3)}
+    print(f"af. 種ごとの写し元: OK（種 {seeds} × 群 {groups} が、種と群に合うフォルダの人物像を使う）")
+
+
+def _write_leaderboard_inputs(root: Path) -> dict[str, Path]:
+    """テスト ad の小さな入力（採点 CSV 2 つ・選び直しの出力 2 つ・jsonl・methods.csv・metrics.csv）を root の下に書く
+
+    Returns:
+        "scores"・"pool"・"llm"・"methods"・"metrics" → 場所
+    """
+    paths = {name: root / name for name in ("scores", "pool", "llm")}
+    for path in paths.values():
+        path.mkdir()
+    head = "kind,label,group,resolution,n_people,floor_mae_pt,rate_mae_pt,part_mae_pt,violations_mean\n"
+    (paths["scores"] / "scores_a.csv").write_text(
+        head + "llm,llm_m_N100_seed42_t:memory_person,5,act20,100,1.0,2.0,3.0,0.5\n"
+        "llm,llm_m_N100_seed43_t:memory_person,5,act20,100,1.0,1.0,2.0,0.7\n"
+        "llm,tagA:selected,5,act20,100,1.0,0.9,2.1,0.2\n"
+        "llm,tagB:selected,5,act20,100,1.0,0.95,2.2,0.3\n"
+        "sa,sa_x_seed42_pool,5,act20,100,1.0,0.2,6.0,0.1\n")
+    (paths["scores"] / "scores_b.csv").write_text(head + "llm,tagA:selected,5,act20,100,1.0,0.9,2.1,0.2\n")
+    os.utime(paths["scores"] / "scores_a.csv", (1_000_000, 1_000_000))       # a が古いファイル
+    runs = ["outputs/llm_memory_trial/llm_m_N100_seed42_t", "outputs/llm_memory_trial/llm_m_N100_seed43_t"]
+    for tag, objective, day_weight in (("tagA", "floor", 1.0), ("tagB", None, 0.05)):
+        (paths["pool"] / tag).mkdir()
+        (paths["pool"] / tag / "args.json").write_text(json.dumps(
+            {"llm": runs, "llm_conditions": ["memory_person"], "objective": objective, "day_weight": day_weight,
+             "n_pick": 100}))
+        (paths["pool"] / tag / "summary.csv").write_text(
+            "group,method,n_candidates,floor_part_pt\n5,greedy,200,2.0\n5,greedy_swap,200,2.0\n")
+    for run, seconds in (("llm_m_N100_seed42_t", [10.0, 20.0]), ("llm_m_N100_seed43_t", [30.0])):
+        (paths["llm"] / run).mkdir()
+        (paths["llm"] / run / "group05_memory_person.jsonl").write_text(
+            "".join(json.dumps({"i": i, "seconds": s}) + "\n" for i, s in enumerate(seconds)))
+    paths["methods"] = root / "methods.csv"
+    paths["methods"].write_text(
+        "method_id,name_ja,role,parent,change,labels,cli,date,decision,decision_reason,setup,report\n"
+        "A,手法 A,手法,,a,tagA:selected,,2026-12-01,基準,,,\n"
+        "Bm,手法 B,手法,A,b,tagB:selected,,2026-12-02,不採用,,,\n"
+        "R,1 回,手法,,r,llm_m_N100_seed42_t:memory_person,,2026-11-30,採用,,,\n"
+        "S,SA,比較手法,,s,sa_x_seed42_pool,,2026-11-17,比較手法,,,\n")
+    paths["metrics"] = root / "metrics.csv"
+    rows = [("rate_mae_pt", "min", "yes", "yes"), ("part_mae_pt", "min", "yes", "no"),
+            ("violations_mean", "min", "yes", "yes"), ("rate_over_floor", "min", "no", "yes"),
+            ("part_over_floor", "min", "no", "no"), ("floor_part_pt", "none", "no", "no"),
+            ("n_runs", "none", "no", "no"), ("run_rate_mae_mean", "min", "no", "no"),
+            ("run_rate_mae_sd", "none", "no", "no"), ("sec_per_diary", "min", "no", "no")]
+    paths["metrics"].write_text("column,name_ja,unit,direction,role,pareto,wide,source,definition\n"
+                                + "".join(f"{c},{c},,{d},,{p},{w},,\n" for c, d, p, w in rows))
+    return paths
+
+
+def test_leaderboard() -> None:
+    """ad. 手法の表（build_leaderboard）"""
+    # 非劣の判定：行 1 は行 0 と行 3 に負ける。行 0 と行 3 は同じ値で引き分け、行 2 は 2 列目だけ負けるので非劣
+    values = np.array([[1.0, 1.0], [2.0, 2.0], [0.5, 3.0], [1.0, 1.0]])
+    assert bl.pareto_front(values) == [[], [0, 3], [], []]
+    directions = pd.DataFrame({"column": ["a", "b", "c"], "direction": ["min", "max", "abs_min"],
+                               "pareto": ["yes", "yes", "yes"]})
+    oriented = bl.oriented(pd.DataFrame({"a": [1.0], "b": [2.0], "c": [-3.0]}), directions)
+    assert np.allclose(oriented, [[1.0, -2.0, 3.0]])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = _write_leaderboard_inputs(Path(tmp))
+        methods, metrics = bl.load_methods(paths["methods"]), bl.load_metrics(paths["metrics"])
+        scores = bl.load_scores(paths["scores"])
+        assert scores.loc[scores["label"] == "tagA:selected", "source_csv"].tolist() == ["scores_a.csv"]
+        long = bl.build_long(methods, scores, paths["pool"], paths["llm"])
+        long = bl.order_columns(bl.mark_non_dominated(long, metrics), metrics)
+        row = {r["method_id"]: r for r in long.to_dict("records")}
+        a, b, r, s = row["A"], row["Bm"], row["R"], row["S"]
+        assert (a["population"], a["n_candidates"], a["compare_set"]) == ("selected", 200, "act20|g05|selected|n200")
+        assert (a["select_objective"], b["select_objective"]) == ("floor", "sum・日次の重み 0.05")
+        assert (a["llm"], a["seeds"], a["n_runs"]) == ("m", "42 43", 2)
+        assert np.isclose(a["run_rate_mae_mean"], 1.5) and np.isclose(a["run_rate_mae_sd"], np.std([2.0, 1.0], ddof=1))
+        assert np.isclose(a["sec_per_diary"], 20.0) and np.isclose(r["sec_per_diary"], 15.0)
+        assert np.isclose(a["rate_over_floor"], 0.9) and np.isclose(a["part_over_floor"], 1.05)
+        assert a["non_dominated"] is True and b["non_dominated"] is False and b["dominated_by"] == "A"
+        assert (r["population"], r["n_runs"]) == ("single_run", 1) and np.isnan(r["run_rate_mae_sd"])
+        assert s["population"] == "baseline" and s["non_dominated"] is None     # 比較手法は判定しない
+        wide = bl.build_wide(long, metrics, list(methods["method_id"]))
+        assert list(wide["method_id"]) == ["A", "Bm", "R", "S"]
+        assert list(wide["nd_groups"])[:2] == ["5", ""] and list(wide["dominated_groups"])[:2] == ["", "5"]
+        assert np.isclose(wide["rate_mae_pt@g05"].to_numpy(dtype=float)[0], 0.9)
+
+        # 同じ行の値がファイルによって違えば止まる
+        (paths["scores"] / "scores_c.csv").write_text(
+            "kind,label,group,resolution,n_people,floor_mae_pt,rate_mae_pt,part_mae_pt,violations_mean\n"
+            "llm,tagA:selected,5,act20,100,1.0,0.8,2.1,0.2\n")
+        try:
+            bl.load_scores(paths["scores"])
+            raise AssertionError("値の違う行で止まらなかった")
+        except ValueError:
+            pass
+        # methods.csv・metrics.csv の書き間違いで止まる
+        paths["methods"].write_text(paths["methods"].read_text().replace("A,b,tagB", "Z,b,tagB"))
+        paths["metrics"].write_text(paths["metrics"].read_text().replace("n_runs,n_runs,,none,,no", "n_runs,n_runs,,none,,yes"))
+        for loader, path in ((bl.load_methods, paths["methods"]), (bl.load_metrics, paths["metrics"])):
+            try:
+                loader(path)
+                raise AssertionError(f"{path.name} の書き間違いで止まらなかった")
+            except ValueError:
+                pass
+    print("ad. 手法の表: OK（非劣の判定・集団と候補の本数・1 回ずつの値・秒数・床の倍率・出どころ・書き間違いの検出）")
+
+
 def main() -> None:
     """全テストを順に実行する"""
     test_segments_to_slots()
@@ -909,6 +1546,17 @@ def main() -> None:
     test_reflexion()
     test_reflexion_prompt_variant()
     test_outline_first()
+    test_group_note()
+    test_opro()
+    test_xml_prompt()
+    test_table_gap()
+    test_react()
+    test_parallel_groups()
+    test_personas_from()
+    test_run_seeds()
+    test_leaderboard()
+    test_tot()
+    test_seed_placeholder()
     print("すべて OK")
 
 

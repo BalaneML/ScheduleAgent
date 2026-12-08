@@ -21,6 +21,11 @@ argument-hint: "[試す案の名前（省くと一覧から始める）]"
   - 手順（Mermaid。名前はコードの変数名にそろえる）
   - 決めた点と理由
   - 判断の線（回す前に決める。今の手順の値は実際の値として出どころを添える）
+    - 採否の線は 1 本だけにする：600 本から選んだ 100 人の時刻別 MAE が、すべての群でこれまでの最良（今の基準）より小さければ採る
+    - 床に届くかは問わない。余裕（0.90 倍など）も付けない
+    - 床の近くの比べ方（2026-12-03）：ある群で、新しい案と今の基準の選んだ集団の時刻別がどちらも床の 1.00 倍以下なら、その群では時刻別に差が無いとみなす。代わりに床に届く回数（前から k 回で選び直し、両表が床の 1.05 倍以内に入る最初の k）が少ないほうを勝ちとする。回数が同じなら、1 回ずつの時刻別（6 回の平均）が小さいほうを勝ちとする（2026-12-04 に追加。床に届く回数は最小が 2 回で、今の基準がそこにいると新しい案が勝てないため）
+    - 違反・人どうしの距離・日次・1 回ずつの合い方は「効き目の線」として記録するが、採否には使わない
+    - 非劣（outputs/leaderboard/leaderboard.csv の non_dominated）も採否には使わない。採らない案でも非劣なら、別の指標で勝つ案として表に残す
   - 満たさないときの次の手
   - 事前の予測
   - 実装する関数の表
@@ -33,7 +38,12 @@ argument-hint: "[試す案の名前（省くと一覧から始める）]"
 - テストを足し、M4 で既存のテストと合わせてすべて通す。空回し（--dry-run）も 1 度回す
 - M5 のリポジトリを M4 の HEAD にそろえる（git bundle → scp → fetch → merge --ff-only）。未コミットの変更は scp で写し、md5 を照らす。コミットはしない
 - M5 で短い本番（数分）を回し、LLM の出力が形式どおりかを確かめる。設定書の案から変えた点は、設定書の「実装で決めた細部」に書く
-- 本番は ~/llm_models/ にシェルスクリプトを置き、nohup caffeinate で起動する
+- llm_memory_trial の本番は src/run_seeds.py で、種を並べて起動する
+  - `SCHEDULE_AGENT_STULA_DIR=$HOME/Repos/DomainTransfer_trial/data/processed/stula nohup caffeinate -i -s .venv/bin/python src/run_seeds.py --seeds 42 43 44 45 46 47 --slots NP -- <llm_memory_trial.py の引数> > ~/llm_models/run_{案の名前}.log 2>&1 &`
+  - llama-server は `-c $((8192*NP)) -np NP` で立てる。NP はメモリ m5-llm-environment に書いた値を使い、--slots にも同じ値を渡す
+  - 終わった種の飛ばし、途中で止まった種の回し直し、回したコードの記録（code_version.txt・code.patch）はランナーが行う
+  - 過去の回と人物像の一覧をそろえて比べるときは、--personas-from に相手の回のフォルダを渡す
+- opro_trial・reflexion_trial（回の間が依存する）は、今までどおり ~/llm_models/ のシェルスクリプトを nohup caffeinate で起動する
   - 回したコードの記録（code_version.txt・code.patch）を残す
   - 途中で止まったときに再開できるようにする
 - 終わりはバックグラウンドで監視する。途中で「進捗は？」と聞かれたら、ログの値を表で答える
@@ -44,6 +54,8 @@ argument-hint: "[試す案の名前（省くと一覧から始める）]"
 - まとめのスクリプトを outputs/{案の名前}_summary/ に置き、判断の線の判定を lines.csv に書く
 - 時刻別行動者率の図（調査・今の手順・新しい手順、20 活動）を描く。タイトルは名前だけにする
 - 出力を読み、どの段で効いたか、どこで止まったかを、LLM の入力・出力・書かれた 1 日の順に確かめる
+- 採らない案・今の基準より優れていない案も、leaderboard/methods.csv に案の行を足し（labels は選んだ集団の `{tag}:selected`、decision と理由は線の判定どおり。同じ手順を別の群で回したときは、その手法の行の labels に `;` で足す）、
+  `.venv/bin/python src/build_leaderboard.py` を回す。新しい指標を足したら leaderboard/metrics.csv にも行を足す
 
 ## 5. 結果を報告する
 - docs/{案の名前}_results.md を natural-japanese のスキルで書く
@@ -52,6 +64,8 @@ argument-hint: "[試す案の名前（省くと一覧から始める）]"
   - 本文（表中心）
   - 最後の節に次の手（判断待ち）
   - 線の判定は設定書の決まりどおりにし、後から線を緩めない
+  - 採った案が違反などを悪くしたときは、どの効き目の線がどれだけ悪くなったかを結論に書く
+  - §2 に、leaderboard_wide.csv の非劣だった群（nd_groups）と、負かした手法（leaderboard.csv の dominated_by）を書く
 - 数値は実際の値（出どころのファイルを添える）と、式で計算した値を分けて書く
 - メモリ（ai-agent-schedule-method-idea.md と MEMORY.md の索引の行）を更新する
 - knowledge build を回し、knowledge-graph のスキルで抽出するかを私に聞く

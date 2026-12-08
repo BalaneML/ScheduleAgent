@@ -1,0 +1,27 @@
+column,name_ja,unit,direction,role,pareto,wide,source,definition
+rate_mae_pt,時刻別 MAE,pt,min,採否,yes,yes,scores,時刻別行動者率（20 活動 × 96 スロット）の公表値との平均絶対誤差。採否の決まりは「この値が全群で今の基準より小さいか」
+rate_over_floor,時刻別 MAE の床の倍率,倍,min,採否,no,yes,build,rate_mae_pt ÷ floor_mae_pt（式で計算）。群をまたいで比べるときに使う
+part_mae_pt,行動者率 MAE,pt,min,較正,yes,yes,scores,行動者率（その活動を 1 日に 1 回以上した人の割合。20 活動）の公表値との平均絶対誤差
+part_over_floor,行動者率 MAE の床の倍率,倍,min,較正,no,no,build,part_mae_pt ÷ floor_part_pt（式で計算）。20 分類で 100 人の行だけ
+violations_mean,違反 / 人,件,min,効き目,yes,yes,scores,R1〜R4 の上限を超えた数の 1 人あたりの平均（20 分類だけ。ルールは LLM に見せない）
+violation_share,違反のある人の割合,割合,min,効き目,no,no,scores,R1〜R4 のどれかで上限を超えた人の割合
+over_R1_sleep,R1 を超えた人の割合,割合,min,効き目,no,no,scores,睡眠のまとまりが 1 日に 2 つ以上ある人の割合
+over_R2_commute,R2 を超えた人の割合,割合,min,効き目,no,no,scores,通勤・通学のまとまりが 3 つ以上ある人の割合（食事・買い物・移動・交際・受診をはさんでも 1 つと数える）
+over_R3_work,R3 を超えた人の割合,割合,min,効き目,no,no,scores,仕事のまとまりが 2 つ以上ある人の割合（食事・買い物・移動・テレビ等・休養をはさんでも 1 つと数える）
+over_R4_school,R4 を超えた人の割合,割合,min,効き目,no,no,scores,学業のまとまりが 2 つ以上ある人の割合（R3 と同じ数え方）
+pairwise_distance,人どうしの距離,割合,max,効き目,no,no,scores,2 人を選んだとき活動が違うスロットの割合の平均（多様さ。400 人を超えるときは 400 人で計算）
+distinct_share,異なる 1 日の割合,割合,max,効き目,no,no,scores,集団の中で互いに異なる 1 日の数 ÷ 人数
+switches_mean,切替回数 / 人,回,none,効き目,no,no,scores,1 人の 1 日で活動が変わる回数の平均。少なすぎると単調で多すぎると細切れなので向きは決めない
+single_slot_share,1 スロットで終わる区間の割合,割合,none,効き目,no,no,scores,15 分だけで終わる活動の区間の割合。細切れの目安で向きは決めない
+rate_rmse_pt,時刻別 RMSE,pt,min,効き目,no,no,scores,時刻別行動者率の公表値との二乗平均平方根誤差（20 分類だけ）
+wake_err_h,起床時刻のずれ,時間,abs_min,評価専用,no,yes,scores,生成した集団の平均起床時刻 − 公表値。評価専用の表なので採否と非劣の判定には使わない
+bed_err_h,就寝時刻のずれ,時間,abs_min,評価専用,no,no,scores,生成した集団の平均就寝時刻 − 公表値。評価専用の表なので採否と非劣の判定には使わない
+floor_mae_pt,時刻別 MAE の床,pt,none,目安,no,no,scores,集計表どおりの分布から n 人を独立に引いたときの時刻別 MAE の期待値（正規近似で式で計算。n は行の人数）
+floor_part_pt,行動者率 MAE の床,pt,none,目安,no,no,build,floor_mae_pt と同じ考え方の行動者率の床。100 人の値を outputs/pool_coverage/*/summary.csv から写す
+n_runs,候補の回の数,回,none,情報,no,no,build,選んだ集団の候補になった回（llm_memory_trial の出力フォルダ × 条件）のうち採点 CSV にある数。1 回の手法は 1
+run_rate_mae_mean,1 回ずつの時刻別 MAE の平均,pt,min,効き目,no,no,build,候補の各回（100 人）の時刻別 MAE の平均
+run_rate_mae_sd,1 回ずつの時刻別 MAE の標準偏差,pt,none,情報,no,yes,build,候補の各回の時刻別 MAE の不偏標準偏差（2 回以上のとき）。種によるばらつきの目安
+run_part_mae_mean,1 回ずつの行動者率 MAE の平均,pt,min,効き目,no,no,build,候補の各回（100 人）の行動者率 MAE の平均
+run_part_mae_sd,1 回ずつの行動者率 MAE の標準偏差,pt,none,情報,no,no,build,候補の各回の行動者率 MAE の不偏標準偏差（2 回以上のとき）
+run_violations_mean,1 回ずつの違反 / 人の平均,件,min,効き目,no,no,build,候補の各回（100 人）の違反 / 人の平均（20 分類だけ）
+sec_per_diary,1 本あたりの秒数,秒,min,費用,no,no,build,候補の各回の jsonl の seconds の全件平均（warmup の人も含む）。LLM を同時に回す数（-np）が違う回どうしは比べられない。warmup を除いた報告書の値とは少し違う
